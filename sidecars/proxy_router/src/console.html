@@ -1338,12 +1338,12 @@
       dmBadge.className = 'badge ok';
       dmBadge.textContent = `常驻运行中 (PID ${dm.daemonPid || '?'})`;
       dmSub.textContent = `浏览器控制台: ${dm.controlUrl || 'http://127.0.0.1:17891'}`;
-      dmBtn.textContent = '停止守护';
-      dmBtn.className = 'btn btn-sm btn-danger';
+      dmBtn.classList.add('hidden');
     } else {
       dmBadge.className = 'badge';
       dmBadge.textContent = '仅 Sidecar 模式';
       dmSub.textContent = '启动后 Antigravity 冷启动第 0 秒即走代理，不受 3 秒时序影响';
+      dmBtn.classList.remove('hidden');
       dmBtn.textContent = '启动常驻';
       dmBtn.className = 'btn btn-sm btn-primary';
     }
