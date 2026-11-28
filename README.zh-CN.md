@@ -35,7 +35,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemin
 ## 使用说明
 
 1. 安装完成后，**重启一次 Antigravity** 使 `version.dll` 生效。
-2. 在 Antigravity 侧边栏 `+` 菜单打开 **Proxy Router** 面板（或浏览器访问 `http://127.0.0.1:17891/`），配置上游代理（如 V2rayN SOCKS5 `127.0.0.1:25888`）即可。
+2. 在 Antigravity 侧边栏 `+` 菜单打开 **Proxy Router** 面板（或浏览器访问 `http://127.0.0.1:17891/`），配置上游代理（如 V2rayN SOCKS5 `127.0.0.1:10808`）即可。
 3. 若 Antigravity 客户端自动更新后覆盖了 `version.dll`，在控制面板「风控与接管」页签点击一次 **接管** 即可恢复。
 
 ## 鸣谢
