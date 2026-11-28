@@ -61,6 +61,7 @@ Write-Host "[OK] Installed plugin to: $dst"
 $daemonScript = Join-Path $dst 'scripts\daemon.ps1'
 if (Test-Path $daemonScript) {
     try {
+        & $daemonScript -Action enable-autostart | Out-Null
         & $daemonScript -Action start
         $cfgBody = '{"connectionMode":"custom"}'
         Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/config' -Method Post -ContentType 'application/json' -Body $cfgBody -TimeoutSec 5 | Out-Null

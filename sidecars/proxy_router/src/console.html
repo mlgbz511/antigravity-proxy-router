@@ -820,6 +820,7 @@
     <div class="scroll-inner">
     <div id="geo-banner" class="banner danger hidden"></div>
     <div id="conflict-banner" class="banner warn hidden"></div>
+    <div id="daemon-warn-banner" class="banner warn hidden"></div>
 
     <!-- TAB 1: Proxies & Connection Mode -->
     <div id="panel-proxies" class="tab-panel">
@@ -1219,6 +1220,19 @@
       conflictBanner.textContent = `检测到进程环境代理变量：${items}`;
     } else {
       conflictBanner.classList.add('hidden');
+    }
+
+    const daemonWarn = $('daemon-warn-banner');
+    const isTakenOver = Boolean(state.dllPatch?.enabled || state.takeover?.settingsTakenOver);
+    if (daemonWarn) {
+      if (isTakenOver && (!state.daemon?.running || !state.daemon?.autostartEnabled)) {
+        daemonWarn.classList.remove('hidden');
+        daemonWarn.textContent = !state.daemon?.running
+          ? '客户端已接管但后台守护未运行，请点击「启动常驻」或在关闭客户端前先「还原」接管，否则下次启动将无法联网。'
+          : '客户端已接管但未开启「Windows 登录自启」，重启电脑后直接打开客户端将无法联网，建议开启自启。';
+      } else {
+        daemonWarn.classList.add('hidden');
+      }
     }
   }
 

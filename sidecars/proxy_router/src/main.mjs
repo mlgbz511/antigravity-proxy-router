@@ -659,12 +659,8 @@ export function createApp({
       }
 
       if (!bridged) {
-        // Complete initial probe (up to 4s) before opening proxy port so strictGeoGuard never
-        // emits false-positive 'unknown' BLOCKED responses when GeoIP falls back on cold boot.
-        await Promise.race([
-          healthMonitor.checkAll({ forceAll: true }).catch(() => {}),
-          new Promise(r => setTimeout(r, 4000)),
-        ]);
+        // Trigger initial probe asynchronously so :17890 binds immediately without a 4s cold-start delay.
+        healthMonitor.checkAll({ forceAll: true }).catch(() => {});
 
         const maxAttempts = isDaemonProcess ? 12 : 1;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
