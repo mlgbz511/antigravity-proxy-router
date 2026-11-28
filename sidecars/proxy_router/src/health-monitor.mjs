@@ -546,16 +546,9 @@ export class HealthMonitor extends EventEmitter {
 
   start({ skipInitial = false } = {}) {
     this.stop();
-    const intervalSec = Math.max(10, Number(this.#configStore.data.options?.healthCheckIntervalSec) || 60);
     if (!skipInitial) {
       this.checkAll({ forceAll: true }).catch(() => {});
     }
-    this.#timer = setInterval(() => {
-      if (this.#configStore.data.connectionMode === 'custom') {
-        this.checkAll({ forceAll: false }).catch(() => {});
-      }
-    }, intervalSec * 1000);
-    this.#timer.unref?.();
   }
 
   stop() {
