@@ -1,4 +1,4 @@
-param([switch]$Uninstall)
+﻿param([switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
 $pluginName = 'antigravity-proxy-router'
 $src = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -26,6 +26,9 @@ if ($Uninstall) {
     } else {
         Write-Host "[OK] Nothing to uninstall"
     }
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    $repairLnk = Join-Path $desktop 'Proxy Router 修复.lnk'
+    if (Test-Path $repairLnk) { Remove-Item -Path $repairLnk -Force -ErrorAction SilentlyContinue }
     return
 }
 
@@ -56,6 +59,23 @@ foreach ($rel in @('plugin.json', 'README.md', 'assets', 'skills', 'sidecars', '
 }
 
 Write-Host "[OK] Installed plugin to: $dst"
+
+# Create desktop repair shortcut (checks/starts daemon and opens console)
+try {
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    $repairScript = Join-Path $dst 'scripts\repair.ps1'
+    if ($desktop -and (Test-Path $repairScript)) {
+        $sh = New-Object -ComObject WScript.Shell
+        $sc = $sh.CreateShortcut((Join-Path $desktop 'Proxy Router 修复.lnk'))
+        $sc.TargetPath = 'powershell.exe'
+        $sc.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$repairScript`""
+        $sc.WorkingDirectory = Split-Path $repairScript -Parent
+        $sc.Save()
+        Write-Host "[OK] Created desktop shortcut: Proxy Router 修复.lnk"
+    }
+} catch {
+    Write-Host "[WARN] Failed to create repair shortcut: $_"
+}
 
 # Auto-configure: start daemon, enable custom routing mode, and take over settings.json
 $daemonScript = Join-Path $dst 'scripts\daemon.ps1'
