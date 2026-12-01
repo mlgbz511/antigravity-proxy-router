@@ -1078,6 +1078,8 @@
   let logCategory = 'all';
   let logDedupe = true;
   let logFilterText = '';
+  let dllPatchBusy = false;
+  let dllPatchNotice = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -1373,19 +1375,42 @@
     const dpSub = $('dll-patch-sub');
     const dpBtn = $('dll-patch-btn');
     if (dpSub && dpBtn) {
+      const activeNotice = (dllPatchNotice && Date.now() < dllPatchNotice.expiresAt) ? dllPatchNotice : null;
+      const noticeHtml = activeNotice
+        ? `<div style="color:${activeNotice.type === 'err' ? 'var(--danger)' : 'var(--ok)'};margin-top:2px;">${escapeHtml(activeNotice.text)}</div>`
+        : '';
+
       if (!dp.supported || !dp.installDir) {
-        dpSub.textContent = '未检测到 Antigravity 安装目录';
-        dpBtn.disabled = true;
+        dpSub.innerHTML = '未检测到 Antigravity 安装目录' + noticeHtml;
+        if (!dllPatchBusy) dpBtn.disabled = true;
       } else if (dp.enabled) {
-        dpSub.innerHTML = `<span style="color:var(--ok)">已接管</span> · ${dp.installDir}\\version.dll`;
-        dpBtn.textContent = '还原';
-        dpBtn.className = 'btn btn-sm btn-danger';
-        dpBtn.disabled = false;
+        dpSub.innerHTML = `<span style="color:var(--ok)">已接管</span> · ${escapeHtml(dp.installDir)}\\version.dll` + noticeHtml;
+        if (!dllPatchBusy) {
+          dpBtn.textContent = '还原';
+          dpBtn.className = 'btn btn-sm btn-danger';
+          dpBtn.disabled = false;
+        }
+      } else if (dp.dllExists) {
+        dpSub.innerHTML = '<span style="color:var(--warn)">检测到残留 version.dll（点击还原将更名为 version.dll.bak）</span>' + noticeHtml;
+        if (!dllPatchBusy) {
+          dpBtn.textContent = '还原';
+          dpBtn.className = 'btn btn-sm btn-danger';
+          dpBtn.disabled = false;
+        }
+      } else if (dp.bakExists) {
+        dpSub.innerHTML = '已解除（已更名为 version.dll.bak，重启客户端生效）' + noticeHtml;
+        if (!dllPatchBusy) {
+          dpBtn.textContent = '接管';
+          dpBtn.className = 'btn btn-sm btn-primary';
+          dpBtn.disabled = !dp.bundledExists && !dp.bakExists;
+        }
       } else {
-        dpSub.textContent = '未接管（接管后无需环境变量/Proxifier，重启客户端生效）';
-        dpBtn.textContent = '接管';
-        dpBtn.className = 'btn btn-sm btn-primary';
-        dpBtn.disabled = !dp.bundledExists;
+        dpSub.innerHTML = '未接管（接管后无需环境变量/Proxifier，重启客户端生效）' + noticeHtml;
+        if (!dllPatchBusy) {
+          dpBtn.textContent = '接管';
+          dpBtn.className = 'btn btn-sm btn-primary';
+          dpBtn.disabled = !dp.bundledExists;
+        }
       }
     }
   }
@@ -1843,20 +1868,65 @@
     }
   });
   $('opt-autostart').addEventListener('click', async () => {
-    const action = state.daemon?.autostartEnabled ? 'autostart-off' : 'autostart-on';
-    state = await api('/api/daemon', 'POST', { action });
-    renderAll();
+    const el = $('opt-autostart');
+    if (el.dataset.busy === '1') return;
+    el.dataset.busy = '1';
+    try {
+      const action = state.daemon?.autostartEnabled ? 'autostart-off' : 'autostart-on';
+      state = await api('/api/daemon', 'POST', { action });
+      renderAll();
+    } catch (err) {
+      const banner = $('geo-banner');
+      if (banner) {
+        banner.classList.remove('hidden');
+        banner.textContent = `自启切换失败: ${err?.message || '请稍后重试'}`;
+      }
+    } finally {
+      el.dataset.busy = '0';
+    }
   });
   $('settings-takeover-btn').addEventListener('click', async () => {
+    const btn = $('settings-takeover-btn');
+    if (btn.disabled) return;
     const action = state.takeover.settingsTakenOver ? 'restore' : 'enable';
-    state = await api('/api/takeover', 'POST', { target: 'settings', action });
-    renderAll();
+    btn.disabled = true;
+    btn.textContent = action === 'restore' ? '还原中...' : '接管中...';
+    try {
+      state = await api('/api/takeover', 'POST', { target: 'settings', action });
+      renderAll();
+    } catch (err) {
+      $('settings-takeover-sub').innerHTML = `<span style="color:var(--danger)">操作失败: ${escapeHtml(err?.message || '请求超时')}</span>`;
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   $('dll-patch-btn')?.addEventListener('click', async () => {
-    const action = state.dllPatch?.enabled ? 'disable' : 'enable';
-    state = await api('/api/dll-patch', 'POST', { action });
-    renderAll();
+    if (dllPatchBusy) return;
+    const btn = $('dll-patch-btn');
+    const action = (state?.dllPatch?.enabled || state?.dllPatch?.dllExists) ? 'disable' : 'enable';
+    dllPatchBusy = true;
+    btn.disabled = true;
+    btn.textContent = action === 'disable' ? '解除中...' : '接管中...';
+    try {
+      state = await api('/api/dll-patch', 'POST', { action });
+      dllPatchNotice = {
+        type: 'ok',
+        text: action === 'disable'
+          ? '已更名为 version.dll.bak，重启客户端后生效'
+          : '已接管 version.dll，重启客户端后生效',
+        expiresAt: Date.now() + 6000,
+      };
+    } catch (err) {
+      dllPatchNotice = {
+        type: 'err',
+        text: '操作失败: ' + (err?.message || '请求超时或服务异常'),
+        expiresAt: Date.now() + 8000,
+      };
+    } finally {
+      dllPatchBusy = false;
+      renderAll();
+    }
   });
 
   // Routing rules tab

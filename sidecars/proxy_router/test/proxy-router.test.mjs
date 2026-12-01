@@ -6,7 +6,8 @@ import path from 'node:path';
 import os from 'node:os';
 import net from 'node:net';
 import http from 'node:http';
-import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { ConfigStore } from '../src/config-store.mjs';
 import { isPrivateOrLoopback, matchDomain, resolveRoute, stripPort } from '../src/matcher.mjs';
@@ -16,6 +17,7 @@ import { ProxyServer } from '../src/proxy-server.mjs';
 import { SettingsManager, parseJsonc } from '../src/settings-manager.mjs';
 import { DaemonManager } from '../src/daemon-manager.mjs';
 import { createApp } from '../src/main.mjs';
+import { getDllStatus, enableDllPatch, disableDllPatch } from '../src/dll-patch-manager.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONSOLE_HTML_PATH = path.resolve(__dirname, '../src/console.html');
@@ -719,5 +721,238 @@ test('main REST API lifecycle and console.html static probes', async () => {
   }
   for (const tabId of ['proxies', 'guard', 'rules', 'logs']) {
     assert.ok(uiHtml.includes(`data-tab="${tabId}"`), `Missing tab ${tabId}`);
+  }
+});
+
+
+// =========================================================================
+// 7. Regression tests for H9-H14 (Concurrency, Corrupt Guard, Wildcard, Close, CSRF, HealthMonitor)
+// =========================================================================
+test('H9 & H10: ConfigStore cross-process safe atomic writes and corrupt JSON non-destructive backup', async () => {
+  const dir = makeTmpDir();
+  try {
+    // H9: sequential + 4 concurrent Node child processes x 10 updates leave zero .tmp/.lock files and zero EPERM crashes
+    const store = new ConfigStore(dir);
+    for (let i = 0; i < 8; i++) {
+      store.update({ routingMode: i % 2 === 0 ? 'rule' : 'global' });
+    }
+    const configStoreUrl = pathToFileURL(path.resolve(__dirname, '../src/config-store.mjs')).href;
+    const workerScript = `
+      import { ConfigStore } from ${JSON.stringify(configStoreUrl)};
+      const dir = process.argv[1];
+      const store = new ConfigStore(dir);
+      for (let i = 0; i < 10; i++) {
+        store.update({ routingMode: i % 2 === 0 ? 'rule' : 'global' });
+      }
+    `;
+    const runChild = () => new Promise((resolve, reject) => {
+      const p = spawn(process.execPath, ['--input-type=module', '-e', workerScript, dir], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let errOut = '';
+      p.stderr.on('data', (d) => { errOut += d.toString(); });
+      p.on('exit', (code) => resolve({ code, errOut }));
+      p.on('error', reject);
+    });
+    const results = await Promise.all([runChild(), runChild(), runChild(), runChild()]);
+    for (const res of results) {
+      assert.equal(res.code, 0, `Concurrent ConfigStore child failed: ${res.errOut}`);
+    }
+    const finalParsed = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+    assert.ok(Array.isArray(finalParsed.rules));
+    const leftovers = fs.readdirSync(dir).filter((f) => f.endsWith('.tmp') || f.endsWith('.lock'));
+    assert.deepEqual(leftovers, []);
+
+    // H10: corrupt config.json is backed up to .corrupt-* and NEVER overwritten with defaults
+    const dir2 = makeTmpDir();
+    try {
+      const cfgPath = path.join(dir2, 'config.json');
+      const broken = '{broken json!!!';
+      fs.writeFileSync(cfgPath, broken, 'utf8');
+      const corruptStore = new ConfigStore(dir2);
+      assert.ok(corruptStore.loadError, 'Expected loadError to be recorded');
+      assert.equal(fs.readFileSync(cfgPath, 'utf8'), broken, 'Corrupt config.json must NOT be overwritten');
+      const backups = fs.readdirSync(dir2).filter((f) => f.startsWith('config.json.corrupt-'));
+      assert.equal(backups.length, 1, 'Expected one .corrupt-* backup file');
+      assert.ok(corruptStore.data.rules.length > 0, 'In-memory fallback should still provide usable defaults');
+    } finally {
+      fs.rmSync(dir2, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('H11: wildcard matcher handles metacharacters and adversarial multi-star patterns in linear time', () => {
+  assert.equal(matchDomain('example.com', { domain: '[a(b+^$|\\', type: 'wildcard', enabled: true }), false);
+  assert.equal(matchDomain('a.b.com', { domain: 'a.*.com', type: 'wildcard', enabled: true }), true);
+  assert.equal(matchDomain('a+b.com', { domain: 'a+b.com', type: 'wildcard', enabled: true }), true);
+  assert.equal(matchDomain('axb.com', { domain: 'a+b.com', type: 'wildcard', enabled: true }), false);
+  assert.equal(matchDomain('xay.com', { domain: 'x?y.com', type: 'wildcard', enabled: true }), true);
+  assert.equal(matchDomain('xy.com', { domain: 'x?y.com', type: 'wildcard', enabled: true }), false);
+
+  const t0 = Date.now();
+  const res = matchDomain('a'.repeat(64) + 'c', {
+    domain: '*a*a*a*a*a*a*a*a*a*a*b',
+    type: 'wildcard',
+    enabled: true,
+  });
+  const elapsed = Date.now() - t0;
+  assert.equal(res, false);
+  assert.ok(elapsed < 50, `Expected linear wildcard < 50ms, got ${elapsed}ms`);
+});
+
+test('H12: ProxyServer.close() destroys active tunnels and resolves in < 1s', async () => {
+  const dir = makeTmpDir();
+  const echo = await startEchoServer();
+  const store = new ConfigStore(dir);
+  store.data.connectionMode = 'disabled';
+  const hm = new HealthMonitor(store, {
+    geoLookupFn: async () => ({ ok: true, latencyMs: 10, country: 'US', exitIp: '1.1.1.1' }),
+    google204Fn: async () => ({ ok: true, latencyMs: 10, statusCode: 204 }),
+  });
+  const proxy = new ProxyServer(store, hm);
+
+  let clientSock = null;
+  try {
+    const addr = await proxy.listen(0, '127.0.0.1');
+    await new Promise((resolve, reject) => {
+      clientSock = net.connect(addr.port, '127.0.0.1', () => {
+        clientSock.write(`CONNECT 127.0.0.1:${echo.port} HTTP/1.1\r\nHost: 127.0.0.1:${echo.port}\r\n\r\n`);
+      });
+      clientSock.once('data', (buf) => {
+        assert.match(buf.toString('utf8'), /200 Connection Established/);
+        resolve();
+      });
+      clientSock.once('error', reject);
+    });
+    assert.equal(proxy.getActiveConnections().length, 1);
+
+    const t0 = Date.now();
+    await proxy.close();
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 1000, `Expected close() < 1000ms, got ${elapsed}ms`);
+    assert.equal(proxy.getActiveConnections().length, 0);
+  } finally {
+    if (clientSock && !clientSock.destroyed) clientSock.destroy();
+    await proxy.close();
+    echo.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('H13: main HTTP API rejects cross-origin POSTs and invalid dll-patch action', async () => {
+  const dir = makeTmpDir();
+  const settingsPath = path.join(dir, 'settings.json');
+  const fakeEnv = new Map();
+  const app = createApp({
+    dataDir: dir,
+    settingsPath,
+    envAdapter: {
+      get: (k) => fakeEnv.get(k) ?? null,
+      set: (k, v) => (v === null ? fakeEnv.delete(k) : fakeEnv.set(k, v)),
+    },
+    registryAdapter: { getRunEntry: () => null, setRunEntry: () => {}, deleteRunEntry: () => {} },
+    geoLookupFn: async () => ({ ok: true, latencyMs: 10, country: 'US', exitIp: '1.2.3.4' }),
+    google204Fn: async () => ({ ok: true, latencyMs: 10, statusCode: 204 }),
+    disableBridge: true,
+  });
+
+  try {
+    const { webAddr } = await app.start({ proxyPort: 0, webPort: 0 });
+    const base = `http://127.0.0.1:${webAddr.port}`;
+
+    const rEvilOrigin = await fetch(`${base}/api/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: JSON.stringify({ routingMode: 'global' }),
+    });
+    assert.equal(rEvilOrigin.status, 403);
+
+    const rNullOrigin = await fetch(`${base}/api/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'null' },
+      body: JSON.stringify({ routingMode: 'global' }),
+    });
+    assert.equal(rNullOrigin.status, 403);
+
+    const rDllBad = await fetch(`${base}/api/dll-patch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: `http://127.0.0.1:${webAddr.port}` },
+      body: JSON.stringify({ action: 'typo' }),
+    });
+    assert.equal(rDllBad.status, 400);
+
+    const rLoopback = await fetch(`${base}/api/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: `http://127.0.0.1:${webAddr.port}` },
+      body: JSON.stringify({ routingMode: 'global' }),
+    });
+    assert.equal(rLoopback.status, 200);
+  } finally {
+    await app.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('H14: HealthMonitor.start() schedules periodic checks and stop() halts them', async () => {
+  const dir = makeTmpDir();
+  try {
+    const store = new ConfigStore(dir);
+    let checks = 0;
+    const hm = new HealthMonitor(store, {
+      geoLookupFn: async () => ({ ok: true, latencyMs: 5, country: 'US', exitIp: '1.1.1.1' }),
+      google204Fn: async () => ({ ok: true, latencyMs: 5, statusCode: 204 }),
+    });
+    hm.checkAll = async () => { checks += 1; return {}; };
+
+    hm.start({ skipInitial: true, intervalMs: 35 });
+    await new Promise((r) => setTimeout(r, 140));
+    hm.stop();
+    const afterStop = checks;
+    assert.ok(afterStop >= 2, `Expected >= 2 periodic checks, got ${afterStop}`);
+
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(checks, afterStop, 'Timer must stop cleanly after stop()');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('dll-patch-manager: enable, idempotent re-enable, disable renames to version.dll.bak, and re-enable', () => {
+  const dir = makeTmpDir();
+  try {
+    fs.writeFileSync(path.join(dir, 'Antigravity.exe'), 'stub', 'utf8');
+
+    const s0 = getDllStatus({ installDirOverride: dir, listenHost: '127.0.0.1', listenPort: 17890 });
+    assert.equal(s0.enabled, false);
+    assert.equal(s0.dllExists, false);
+    assert.equal(s0.bakExists, false);
+
+    const s1 = enableDllPatch({ installDirOverride: dir, listenHost: '127.0.0.1', listenPort: 17890 });
+    assert.equal(s1.enabled, true);
+    assert.equal(s1.dllExists, true);
+    assert.equal(s1.dllInSync, true);
+    assert.equal(s1.configPointingToUs, true);
+
+    // Idempotent re-enable must succeed without touching matching DLL
+    const s2 = enableDllPatch({ installDirOverride: dir, listenHost: '127.0.0.1', listenPort: 17890 });
+    assert.equal(s2.enabled, true);
+    assert.equal(s2.dllExists, true);
+
+    // Disable must rename version.dll -> version.dll.bak and remove config.json
+    const s3 = disableDllPatch({ installDirOverride: dir, listenHost: '127.0.0.1', listenPort: 17890 });
+    assert.equal(s3.enabled, false);
+    assert.equal(s3.dllExists, false);
+    assert.equal(s3.bakExists, true);
+    assert.equal(fs.existsSync(path.join(dir, 'version.dll')), false);
+    assert.equal(fs.existsSync(path.join(dir, 'version.dll.bak')), true);
+    assert.equal(fs.existsSync(path.join(dir, 'config.json')), false);
+
+    // Re-enable cleans up version.dll.bak and restores version.dll
+    const s4 = enableDllPatch({ installDirOverride: dir, listenHost: '127.0.0.1', listenPort: 17890 });
+    assert.equal(s4.enabled, true);
+    assert.equal(s4.dllExists, true);
+    assert.equal(s4.bakExists, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

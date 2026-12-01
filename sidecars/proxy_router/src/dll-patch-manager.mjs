@@ -13,6 +13,35 @@ function sha256File(filePath) {
   return hash.digest('hex');
 }
 
+function cleanupStaleBaks(installDir, keepPath = null) {
+  try {
+    for (const entry of fs.readdirSync(installDir)) {
+      if (!entry.startsWith('version.dll.bak.')) continue;
+      const full = path.join(installDir, entry);
+      if (keepPath && full === keepPath) continue;
+      try { fs.unlinkSync(full); } catch {}
+    }
+  } catch {}
+}
+
+/**
+ * Rename an active (possibly memory-mapped) file to `.bak` so disabling works even while Antigravity is running.
+ * Falls back to a timestamped `.bak.<ts>` if `.bak` itself is locked by an older running process.
+ */
+function rotateFileToBak(filePath, bakPath) {
+  try {
+    if (fs.existsSync(bakPath)) fs.unlinkSync(bakPath);
+  } catch {}
+  try {
+    fs.renameSync(filePath, bakPath);
+    return bakPath;
+  } catch {
+    const altBak = `${bakPath}.${Date.now()}`;
+    fs.renameSync(filePath, altBak);
+    return altBak;
+  }
+}
+
 export function getBundledDllPath() {
   return path.resolve(__dirname, '..', '..', '..', 'assets', 'bin', 'version.dll');
 }
@@ -45,14 +74,22 @@ export function getDllStatus({ listenHost = '127.0.0.1', listenPort = 17890, ins
       installDir: null,
       dllExists: false,
       dllInSync: false,
+      bakExists: false,
       configPointingToUs: false,
       enabled: false,
     };
   }
 
   const targetDll = path.join(installDir, 'version.dll');
-  const targetCfg = path.join(installDir, 'config.json');
   const dllExists = fs.existsSync(targetDll);
+  const targetCfg = path.join(installDir, 'config.json');
+
+  let bakExists = false;
+  try {
+    bakExists = fs.readdirSync(installDir).some((f) => f === 'version.dll.bak' || f.startsWith('version.dll.bak.'));
+  } catch {
+    bakExists = fs.existsSync(path.join(installDir, 'version.dll.bak'));
+  }
 
   let dllInSync = false;
   if (dllExists && bundledExists) {
@@ -82,6 +119,7 @@ export function getDllStatus({ listenHost = '127.0.0.1', listenPort = 17890, ins
     installDir,
     dllExists,
     dllInSync,
+    bakExists,
     configPointingToUs,
     enabled: dllExists && configPointingToUs,
   };
@@ -89,18 +127,47 @@ export function getDllStatus({ listenHost = '127.0.0.1', listenPort = 17890, ins
 
 export function enableDllPatch({ listenHost = '127.0.0.1', listenPort = 17890, installDirOverride = null } = {}) {
   const bundledPath = getBundledDllPath();
-  if (!fs.existsSync(bundledPath)) {
-    throw new Error(`Bundled version.dll not found at ${bundledPath}`);
-  }
+  const bundledExists = fs.existsSync(bundledPath);
   const installDir = installDirOverride || findAntigravityInstallDir();
   if (!installDir) {
     throw new Error('Antigravity installation directory not found');
   }
 
   const targetDll = path.join(installDir, 'version.dll');
+  const targetBak = path.join(installDir, 'version.dll.bak');
   const targetCfg = path.join(installDir, 'config.json');
 
-  fs.copyFileSync(bundledPath, targetDll);
+  if (fs.existsSync(targetDll)) {
+    if (bundledExists) {
+      let matches = false;
+      try {
+        matches = sha256File(targetDll) === sha256File(bundledPath);
+      } catch {
+        matches = false;
+      }
+      if (!matches) {
+        try {
+          fs.copyFileSync(bundledPath, targetDll);
+        } catch (err) {
+          if (err?.code === 'EPERM' || err?.code === 'EBUSY') {
+            rotateFileToBak(targetDll, targetBak);
+            fs.copyFileSync(bundledPath, targetDll);
+          } else {
+            throw err;
+          }
+        }
+      }
+    }
+  } else if (bundledExists) {
+    fs.copyFileSync(bundledPath, targetDll);
+    try { if (fs.existsSync(targetBak)) fs.unlinkSync(targetBak); } catch {}
+    cleanupStaleBaks(installDir);
+  } else if (fs.existsSync(targetBak)) {
+    fs.renameSync(targetBak, targetDll);
+  } else {
+    throw new Error(`Bundled version.dll not found at ${bundledPath}`);
+  }
+
   const cfgObj = {
     proxy: {
       type: 'http',
@@ -119,10 +186,22 @@ export function disableDllPatch({ listenHost = '127.0.0.1', listenPort = 17890, 
     return getDllStatus({ listenHost, listenPort });
   }
   const targetDll = path.join(installDir, 'version.dll');
+  const targetBak = path.join(installDir, 'version.dll.bak');
   const targetCfg = path.join(installDir, 'config.json');
 
-  if (fs.existsSync(targetDll)) fs.unlinkSync(targetDll);
-  if (fs.existsSync(targetCfg)) fs.unlinkSync(targetCfg);
+  let keptBak = null;
+  if (fs.existsSync(targetDll)) {
+    keptBak = rotateFileToBak(targetDll, targetBak);
+  }
+  cleanupStaleBaks(installDir, keptBak);
+
+  if (fs.existsSync(targetCfg)) {
+    try {
+      fs.unlinkSync(targetCfg);
+    } catch {
+      try { fs.renameSync(targetCfg, `${targetCfg}.bak`); } catch {}
+    }
+  }
 
   return getDllStatus({ listenHost, listenPort, installDirOverride: installDir });
 }

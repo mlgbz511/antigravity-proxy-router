@@ -13,7 +13,10 @@ import { getDllStatus, enableDllPatch, disableDllPatch } from './dll-patch-manag
 const CONSOLE_HTML_URL = new URL('./console.html', import.meta.url);
 const DEFAULT_CONTROL_PORT = parseInt(process.env.ANTIGRAVITY_PROXY_ROUTER_CONTROL_PORT || '17891', 10) || 17891;
 
-function readJsonBody(req) {
+function readRawBody(req) {
+  if (req._rawBody !== undefined) {
+    return Promise.resolve(req._rawBody);
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -27,16 +30,23 @@ function readJsonBody(req) {
       chunks.push(chunk);
     });
     req.on('end', () => {
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
-      if (!raw) return resolve({});
-      try {
-        resolve(JSON.parse(raw));
-      } catch {
-        reject(new Error('Invalid JSON body'));
-      }
+      const buf = Buffer.concat(chunks);
+      req._rawBody = buf;
+      resolve(buf);
     });
     req.once('error', reject);
   });
+}
+
+async function readJsonBody(req) {
+  const buf = await readRawBody(req);
+  const raw = buf.toString('utf8').trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error('Invalid JSON body');
+  }
 }
 
 function sendJson(res, statusCode, payload) {
@@ -46,6 +56,63 @@ function sendJson(res, statusCode, payload) {
     'Cache-Control': 'no-store',
   });
   res.end(body);
+}
+
+function isLoopbackHost(raw) {
+  if (typeof raw !== 'string') return false;
+  let h = raw.trim().toLowerCase();
+  if (!h) return false;
+  if (h.startsWith('[')) {
+    const end = h.indexOf(']');
+    if (end === -1) return false;
+    h = h.slice(1, end);
+  } else {
+    const idx = h.indexOf(':');
+    if (idx !== -1) h = h.slice(0, idx);
+  }
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+function checkMutatingOrigin(req, res) {
+  const method = (req.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+  if (!isLoopbackHost(req.headers.host || '')) {
+    sendJson(res, 403, { error: 'Forbidden: non-loopback Host header' });
+    return false;
+  }
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    const o = String(origin).trim();
+    if (!o || o.toLowerCase() === 'null') {
+      sendJson(res, 403, { error: 'Forbidden: opaque Origin header' });
+      return false;
+    }
+    try {
+      const u = new URL(o);
+      if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !isLoopbackHost(u.hostname)) {
+        sendJson(res, 403, { error: 'Forbidden: cross-origin request blocked' });
+        return false;
+      }
+    } catch {
+      sendJson(res, 403, { error: 'Forbidden: invalid Origin header' });
+      return false;
+    }
+    return true;
+  }
+  const referer = req.headers.referer;
+  if (referer !== undefined) {
+    try {
+      const u = new URL(String(referer).trim());
+      if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !isLoopbackHost(u.hostname)) {
+        sendJson(res, 403, { error: 'Forbidden: cross-origin Referer blocked' });
+        return false;
+      }
+    } catch {
+      sendJson(res, 403, { error: 'Forbidden: invalid Referer header' });
+      return false;
+    }
+  }
+  return true;
 }
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -68,7 +135,7 @@ function stripHopByHop(headers) {
   return out;
 }
 
-function forwardToDaemon(req, res, targetHost, targetPort, extraHeaders = {}) {
+function forwardToDaemon(req, res, targetHost, targetPort, extraHeaders = {}, rawBody = null) {
   return new Promise((resolve) => {
     let settled = false;
     const done = (ok) => {
@@ -77,6 +144,10 @@ function forwardToDaemon(req, res, targetHost, targetPort, extraHeaders = {}) {
       resolve(ok);
     };
     const headers = { ...stripHopByHop(req.headers), ...extraHeaders };
+    const method = (req.method || 'GET').toUpperCase();
+    if (rawBody !== null && method !== 'GET' && method !== 'HEAD') {
+      headers['content-length'] = String(rawBody.length);
+    }
     const outReq = http.request({
       host: targetHost,
       port: targetPort,
@@ -89,10 +160,18 @@ function forwardToDaemon(req, res, targetHost, targetPort, extraHeaders = {}) {
       res.writeHead(outRes.statusCode || 200, stripHopByHop(outRes.headers));
       outRes.pipe(res);
       outRes.once('end', () => done(true));
+      outRes.once('close', () => done(true));
+      outRes.once('error', () => done(false));
     });
     outReq.on('timeout', () => { outReq.destroy(); done(false); });
     outReq.on('error', () => done(false));
-    req.pipe(outReq);
+    if (rawBody !== null && method !== 'GET' && method !== 'HEAD') {
+      outReq.end(rawBody);
+    } else if (method === 'GET' || method === 'HEAD') {
+      outReq.end();
+    } else {
+      req.pipe(outReq);
+    }
   });
 }
 
@@ -213,6 +292,8 @@ export function createApp({
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = url.pathname;
 
+    if (!checkMutatingOrigin(req, res)) return;
+
     try {
       // Identity endpoint always belongs to THIS process
       if (req.method === 'GET' && pathname === '/api/identity') {
@@ -264,19 +345,23 @@ export function createApp({
 
       // Transparent HTTP bridge to daemon when running as Sidecar bridge
       if (bridged) {
+        const method = (req.method || 'GET').toUpperCase();
+        const rawBody = (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS')
+          ? await readRawBody(req)
+          : null;
         const bridgeHeaders = {
           'x-agy-host-reported': '1',
           'x-agy-host-https-proxy': process.env.HTTPS_PROXY || process.env.https_proxy || '',
           'x-agy-host-http-proxy': process.env.HTTP_PROXY || process.env.http_proxy || '',
         };
-        const ok = await forwardToDaemon(req, res, controlHost, controlPort, bridgeHeaders);
+        const ok = await forwardToDaemon(req, res, controlHost, controlPort, bridgeHeaders, rawBody);
         if (ok) return;
         // Brief grace check in case daemon is in the middle of a quick restart
         for (let i = 0; i < 4; i++) {
           await new Promise(r => setTimeout(r, 400));
           const stillUp = await probeControlEndpoint(controlHost, controlPort, 500);
           if (stillUp) {
-            const retryOk = await forwardToDaemon(req, res, controlHost, controlPort, bridgeHeaders);
+            const retryOk = await forwardToDaemon(req, res, controlHost, controlPort, bridgeHeaders, rawBody);
             if (retryOk) return;
           }
         }
@@ -344,7 +429,7 @@ export function createApp({
         const launchRes = daemonManager.launchAntigravity({
           settingsManager,
           configStore,
-          restart: body.restart !== false,
+          restart: body.restart === true,
         });
         sendJson(res, 200, { ...launchRes, status: await getFullStatus() });
         return;
@@ -352,6 +437,9 @@ export function createApp({
 
       if (req.method === 'POST' && pathname === '/api/dll-patch') {
         const body = await readJsonBody(req);
+        if (body.action !== 'enable' && body.action !== 'disable') {
+          return sendJson(res, 400, { error: 'Invalid dll-patch action; expected "enable" or "disable"' });
+        }
         const cfg = configStore.data;
         if (body.action === 'disable') {
           disableDllPatch({ listenHost: cfg.listenHost, listenPort: cfg.listenPort });
@@ -598,7 +686,11 @@ export function createApp({
 
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
-      sendJson(res, 500, { error: err.message });
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: err?.message || String(err) });
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
     }
   });
 
