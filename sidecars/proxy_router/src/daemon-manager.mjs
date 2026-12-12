@@ -97,7 +97,109 @@ export function probeControlEndpoint(controlHost = '127.0.0.1', controlPort = 17
   });
 }
 
+const SCHEDULED_TASK_NAME = 'AntigravityProxyRouter';
+
+function runPsEncoded(script, timeout = 15000) {
+  const ps = `$ErrorActionPreference = 'Stop'\n${script}`;
+  return execFileSync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')],
+    { encoding: 'utf8', windowsHide: true, timeout, stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+}
+
+export function parseTaskQuery(stdout) {
+  if (!stdout || /<Enabled>\s*false\s*<\/Enabled>/i.test(stdout)) return null;
+  // schtasks /Query /XML output: extract <Command> + <Arguments>
+  const cmd = stdout.match(/<Command>([\s\S]*?)<\/Command>/i)?.[1]?.trim();
+  if (!cmd) return null;
+  const args = stdout.match(/<Arguments>([\s\S]*?)<\/Arguments>/i)?.[1]?.trim() || '';
+  const decode = (s) => s.replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+  return `[task] ${decode(cmd)} ${decode(args)}`.trim();
+}
+
+/**
+ * Logon autostart via Task Scheduler (per-user, no admin). Unlike HKCU\\Run, it does not
+ * appear as an unfamiliar "wscript.exe" entry in Task Manager Startup Apps.
+ * Keeps the registryAdapter interface for compatibility; StartupApproved only applies to legacy Run.
+ */
 function defaultRegistryAdapter() {
+  let cachedRun = { at: 0, value: null };
+  const queryTask = () => {
+    try {
+      const out = execFileSync('schtasks.exe', ['/Query', '/TN', SCHEDULED_TASK_NAME, '/XML'],
+        { encoding: 'utf8', windowsHide: true, timeout: 4000, stdio: ['ignore', 'pipe', 'ignore'] });
+      return parseTaskQuery(out);
+    } catch {
+      return null;
+    }
+  };
+  const queryTaskAsync = async () => {
+    try {
+      const { stdout } = await execFileAsync('schtasks.exe', ['/Query', '/TN', SCHEDULED_TASK_NAME, '/XML'],
+        { encoding: 'utf8', windowsHide: true, timeout: 4000 });
+      return parseTaskQuery(stdout);
+    } catch {
+      return null;
+    }
+  };
+  const legacy = legacyRunKeyAdapter();
+  return {
+    getRunEntry() {
+      if (process.platform !== 'win32') return null;
+      const now = Date.now();
+      if (now - cachedRun.at < 5000) return cachedRun.value;
+      const val = queryTask() || legacy.getRunEntry();
+      cachedRun = { at: now, value: val };
+      return val;
+    },
+    async getRunEntryAsync() {
+      if (process.platform !== 'win32') return null;
+      const now = Date.now();
+      if (now - cachedRun.at < 5000) return cachedRun.value;
+      const val = (await queryTaskAsync()) || (await legacy.getRunEntryAsync());
+      cachedRun = { at: Date.now(), value: val };
+      return val;
+    },
+    setRunEntry(cmdValue, { execute, argument } = {}) {
+      if (process.platform !== 'win32') return;
+      const esc = (s) => String(s).replace(/'/g, "''");
+      runPsEncoded(`
+$u = "$env:USERDOMAIN\\$env:USERNAME"
+$a = New-ScheduledTaskAction -Execute '${esc(execute)}' -Argument '${esc(argument)}'
+$t = New-ScheduledTaskTrigger -AtLogOn -User $u
+$p = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited
+$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName '${SCHEDULED_TASK_NAME}' -Description 'Antigravity Proxy Router background daemon' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null
+`);
+      legacy.deleteRunEntry();
+      legacy.deleteStartupApprovedEntry();
+      cachedRun = { at: Date.now(), value: `[task] ${cmdValue}` };
+    },
+    deleteRunEntry() {
+      if (process.platform !== 'win32') return;
+      try {
+        execFileSync('schtasks.exe', ['/Delete', '/TN', SCHEDULED_TASK_NAME, '/F'],
+          { windowsHide: true, timeout: 5000, stdio: ['ignore', 'ignore', 'ignore'] });
+      } catch {}
+      legacy.deleteRunEntry();
+      legacy.deleteStartupApprovedEntry();
+      cachedRun = { at: Date.now(), value: null };
+    },
+    isStartupApprovedDisabled() {
+      // Only meaningful when the legacy Run entry is what provides autostart
+      return !queryTask() && Boolean(legacy.getRunEntry()) && legacy.isStartupApprovedDisabled();
+    },
+    async isStartupApprovedDisabledAsync() {
+      if (await queryTaskAsync()) return false;
+      return Boolean(await legacy.getRunEntryAsync()) && (await legacy.isStartupApprovedDisabledAsync());
+    },
+    enableStartupApproved() {},
+    deleteStartupApprovedEntry() {},
+  };
+}
+
+function legacyRunKeyAdapter() {
   let cachedRun = { at: 0, value: null };
   let cachedApproved = { at: 0, disabled: false };
   return {
@@ -330,8 +432,9 @@ export class DaemonManager {
     if (enabled) {
       const vbsPath = this.ensureHiddenLauncherVbs();
       const wscriptExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wscript.exe');
-      const cmd = `"${wscriptExe}" //B //Nologo "${vbsPath}"`;
-      this.#registry.setRunEntry(cmd);
+      const argument = `//B //Nologo "${vbsPath}"`;
+      const cmd = `"${wscriptExe}" ${argument}`;
+      this.#registry.setRunEntry(cmd, { execute: wscriptExe, argument });
       this.#registry.enableStartupApproved?.();
     } else {
       this.#registry.deleteRunEntry();

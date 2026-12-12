@@ -309,14 +309,37 @@ export class HealthMonitor extends EventEmitter {
   #google204Fn;
   #speedTestFn;
   #checking = false;
+  #recoveryTimer = null;
+  #recoveryAttempt = 0;
+  #stopped = false;
+  #inflightCheckAllPromise = null;
+  #inflightReadyPromise = null;
+  #unavailableRetryMs;
+  #geoBlockedRetryMs;
+  #recoveryDelaysMs;
 
-  constructor(configStore, { geoLookupFn, google204Fn, speedTestFn } = {}) {
+  constructor(
+    configStore,
+    {
+      geoLookupFn,
+      google204Fn,
+      speedTestFn,
+      unavailableRetryMs = 3000,
+      geoBlockedRetryMs = 15000,
+      recoveryDelaysMs = [5000, 10000, 15000, 30000, 60000],
+    } = {}
+  ) {
     super();
     this.#configStore = configStore;
     this.#geoLookupFn = geoLookupFn || defaultGeoLookup;
     // If tests mock geoLookupFn without specifying google204Fn, avoid hitting external gstatic
     this.#google204Fn = google204Fn || (geoLookupFn ? async () => null : defaultGoogle204Probe);
     this.#speedTestFn = speedTestFn || defaultSpeedTest;
+    this.#unavailableRetryMs = unavailableRetryMs;
+    this.#geoBlockedRetryMs = geoBlockedRetryMs;
+    this.#recoveryDelaysMs = Array.isArray(recoveryDelaysMs) && recoveryDelaysMs.length > 0
+      ? recoveryDelaysMs
+      : [5000, 10000, 15000, 30000, 60000];
   }
 
   getStatus(proxyId) {
@@ -460,6 +483,10 @@ export class HealthMonitor extends EventEmitter {
       error,
     };
     this.#statuses.set(proxy.id, record);
+    if ((status === 'connected' || status === 'geo_blocked') && this.#configStore.getActiveProxy()?.id === proxy.id) {
+      this.#clearRecoveryTimer();
+      this.#recoveryAttempt = 0;
+    }
     this.emit('update', { proxyId: proxy.id, record });
     return record;
   }
@@ -482,24 +509,118 @@ export class HealthMonitor extends EventEmitter {
 
   /** Check active proxy (or all enabled proxies) and auto-switch if needed */
   async checkAll({ forceAll = true } = {}) {
-    if (this.#checking) return this.getAllStatuses();
+    if (this.#inflightCheckAllPromise) return this.#inflightCheckAllPromise;
     this.#checking = true;
-    try {
-      const cfg = this.#configStore.data;
-      const enabled = cfg.proxies.filter(p => p.enabled);
+    this.#inflightCheckAllPromise = (async () => {
+      try {
+        const cfg = this.#configStore.data;
+        const enabled = cfg.proxies.filter(p => p.enabled);
 
-      if (forceAll) {
-        await Promise.all(enabled.map(p => this.checkProxy(p)));
-      } else {
-        const active = this.#configStore.getActiveProxy();
-        if (active) await this.checkProxy(active);
+        if (forceAll) {
+          await Promise.all(enabled.map(p => this.checkProxy(p)));
+        } else {
+          const active = this.#configStore.getActiveProxy();
+          if (active) await this.checkProxy(active);
+        }
+
+        this.tryAutoSwitch();
+        return this.getAllStatuses();
+      } finally {
+        this.#checking = false;
+        this.#inflightCheckAllPromise = null;
       }
+    })();
+    return this.#inflightCheckAllPromise;
+  }
 
-      this.tryAutoSwitch();
-      return this.getAllStatuses();
-    } finally {
-      this.#checking = false;
+  #clearRecoveryTimer() {
+    if (this.#recoveryTimer) {
+      clearTimeout(this.#recoveryTimer);
+      this.#recoveryTimer = null;
     }
+  }
+
+  #scheduleRecoveryIfNeeded() {
+    if (this.#stopped) return;
+    const cfg = this.#configStore.data;
+    if (cfg.connectionMode !== 'custom') {
+      this.#clearRecoveryTimer();
+      this.#recoveryAttempt = 0;
+      return;
+    }
+    const active = this.#configStore.getActiveProxy();
+    if (!active) {
+      this.#clearRecoveryTimer();
+      this.#recoveryAttempt = 0;
+      return;
+    }
+    const st = this.getStatus(active.id);
+    if (st.status !== 'unknown' && st.status !== 'unavailable') {
+      this.#clearRecoveryTimer();
+      this.#recoveryAttempt = 0;
+      return;
+    }
+    if (this.#recoveryTimer || this.#recoveryAttempt >= this.#recoveryDelaysMs.length) return;
+    const delayMs = this.#recoveryDelaysMs[this.#recoveryAttempt++];
+    this.#recoveryTimer = setTimeout(async () => {
+      this.#recoveryTimer = null;
+      if (this.#stopped) return;
+      const cur = this.#configStore.getActiveProxy();
+      if (!cur) return;
+      const curSt = this.getStatus(cur.id);
+      if (curSt.status === 'unknown' || curSt.status === 'unavailable') {
+        try {
+          await this.checkProxy(cur);
+          this.tryAutoSwitch();
+        } catch {}
+        this.#scheduleRecoveryIfNeeded();
+      }
+    }, delayMs);
+    this.#recoveryTimer.unref?.();
+  }
+
+  /**
+   * On-demand verification when strictGeoGuard would block traffic (e.g., upstream SOCKS5
+   * proxy booted slower than this daemon). Coalesces concurrent callers.
+   * Returns up-to-date `isBlocked()` boolean.
+   */
+  async ensureReadyForTraffic() {
+    if (!this.isBlocked()) return false;
+    if (this.#inflightReadyPromise) {
+      await this.#inflightReadyPromise;
+      return this.isBlocked();
+    }
+    if (this.#inflightCheckAllPromise) {
+      await this.#inflightCheckAllPromise;
+      if (!this.isBlocked()) return false;
+    }
+
+    const active = this.#configStore.getActiveProxy();
+    if (!active) return true;
+    const st = this.getStatus(active.id);
+    const now = Date.now();
+    let shouldProbe = false;
+    if (st.status === 'unknown') {
+      shouldProbe = true;
+    } else if (st.status === 'unavailable') {
+      shouldProbe = !st.lastCheck || (now - st.lastCheck) >= this.#unavailableRetryMs;
+    } else if (st.status === 'geo_blocked') {
+      shouldProbe = !st.lastCheck || (now - st.lastCheck) >= this.#geoBlockedRetryMs;
+    }
+    if (!shouldProbe) return this.isBlocked();
+
+    this.#inflightReadyPromise = (async () => {
+      try {
+        await this.checkProxy(active);
+        this.tryAutoSwitch();
+      } catch {
+        // leave status as-is on probe error
+      } finally {
+        this.#inflightReadyPromise = null;
+      }
+    })();
+    await this.#inflightReadyPromise;
+    return this.isBlocked();
   }
 
   /** If active proxy is unavailable/geo_blocked and autoSwitch is on, select first connected enabled proxy */
@@ -546,15 +667,29 @@ export class HealthMonitor extends EventEmitter {
 
   start({ skipInitial = false } = {}) {
     this.stop();
+    this.#stopped = false;
     if (!skipInitial) {
-      this.checkAll({ forceAll: true }).catch(() => {});
+      this.checkAll({ forceAll: true })
+        .catch(() => {})
+        .finally(() => {
+          if (!this.#stopped) this.#scheduleRecoveryIfNeeded();
+        });
+    } else {
+      Promise.resolve(this.#inflightCheckAllPromise)
+        .catch(() => {})
+        .finally(() => {
+          if (!this.#stopped) this.#scheduleRecoveryIfNeeded();
+        });
     }
   }
 
   stop() {
+    this.#stopped = true;
     if (this.#timer) {
       clearInterval(this.#timer);
       this.#timer = null;
     }
+    this.#clearRecoveryTimer();
+    this.#recoveryAttempt = 0;
   }
 }

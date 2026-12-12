@@ -104,17 +104,25 @@ function runPowerShellEncoded(script) {
   );
 }
 
+export function classifyShortcutLocation(shortcutPath = '') {
+  const norm = String(shortcutPath || '').replace(/\//g, '\\').toLowerCase();
+  if (norm.includes('\\start menu\\')) return '开始菜单';
+  if (norm.includes('\\user pinned\\taskbar\\')) return '任务栏';
+  if (norm.includes('\\desktop\\') || norm.includes('\\桌面\\')) return '桌面';
+  return '其他';
+}
+
 export function getShortcutSearchDirs() {
   if (process.platform !== 'win32') return [];
   const dirs = [];
   try {
     const desktop = runPowerShellEncoded('[Environment]::GetFolderPath("Desktop")').trim();
-    if (desktop) dirs.push({ dir: desktop, recurse: false });
+    if (desktop) dirs.push({ dir: desktop, recurse: false, label: '桌面' });
   } catch {}
   const appData = process.env.APPDATA;
   if (appData) {
-    dirs.push({ dir: path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs'), recurse: true });
-    dirs.push({ dir: path.join(appData, 'Microsoft', 'Internet Explorer', 'Quick Launch', 'User Pinned', 'TaskBar'), recurse: false });
+    dirs.push({ dir: path.join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs'), recurse: true, label: '开始菜单' });
+    dirs.push({ dir: path.join(appData, 'Microsoft', 'Internet Explorer', 'Quick Launch', 'User Pinned', 'TaskBar'), recurse: false, label: '任务栏' });
   }
   return dirs.filter((d) => d.dir && fs.existsSync(d.dir));
 }
@@ -122,7 +130,9 @@ export function getShortcutSearchDirs() {
 function normalizeSearchSpecs(searchDirs) {
   if (!searchDirs) return getShortcutSearchDirs();
   return searchDirs
-    .map((entry) => (typeof entry === 'string' ? { dir: entry, recurse: false } : entry))
+    .map((entry) => (typeof entry === 'string'
+      ? { dir: entry, recurse: false, label: null }
+      : { ...entry, label: entry?.label || null }))
     .filter((entry) => entry?.dir && fs.existsSync(entry.dir));
 }
 
@@ -159,6 +169,7 @@ foreach ($s in $cfg.specs) {
       $items += [PSCustomObject]@{
         path = $f.FullName
         name = $f.Name
+        location = [string]$s.label
         targetPath = [string]$sc.TargetPath
         arguments = [string]$sc.Arguments
         workingDirectory = [string]$sc.WorkingDirectory
@@ -199,6 +210,7 @@ if ($items.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($items) -C
     if (matchesExe) {
       matched.push({
         ...item,
+        location: item.location || classifyShortcutLocation(item.path),
         takenOver: isWscriptLauncher,
       });
     }
@@ -255,6 +267,7 @@ export function getShortcutTakeoverStatus(configStore, { targetExe = null, searc
     shortcuts: shortcuts.map((s) => ({
       path: s.path,
       name: s.name,
+      location: s.location || classifyShortcutLocation(s.path),
       takenOver: s.takenOver,
       targetPath: s.targetPath,
     })),
@@ -265,7 +278,7 @@ export function getShortcutTakeoverStatus(configStore, { targetExe = null, searc
 
 export function enableShortcutTakeover(
   configStore,
-  { dataDir = null, prelaunchPath = path.resolve(__dirname, 'prelaunch.mjs'), targetExe = null, searchDirs = null } = {}
+  { dataDir = null, prelaunchPath = path.resolve(__dirname, 'prelaunch.mjs'), targetExe = null, searchDirs = null, shortcutPath = null } = {}
 ) {
   if (process.platform !== 'win32') {
     throw new Error('Shortcut takeover is supported on Windows only');
@@ -278,12 +291,19 @@ export function enableShortcutTakeover(
   const vbsPath = ensureLaunchAntigravityVbs(dataDir, prelaunchPath);
   const wscriptExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wscript.exe');
   const discovered = discoverAntigravityShortcuts({ targetExe: resolvedExe, searchDirs });
+  const targets = shortcutPath
+    ? discovered.filter((sc) => sc.path.toLowerCase() === String(shortcutPath).toLowerCase())
+    : discovered;
+
+  if (shortcutPath && targets.length === 0) {
+    throw new Error(`Shortcut not found: ${shortcutPath}`);
+  }
 
   const existingEntries = configStore?.data?.shortcutBackup?.entries || {};
   const nextEntries = { ...existingEntries };
   const mutations = [];
 
-  for (const sc of discovered) {
+  for (const sc of targets) {
     const key = sc.path.toLowerCase();
     let orig = nextEntries[key];
     if (!orig) {
@@ -334,7 +354,7 @@ export function enableShortcutTakeover(
   return getShortcutTakeoverStatus(configStore, { targetExe: resolvedExe, searchDirs, forceRefresh: true });
 }
 
-export function restoreShortcutTakeover(configStore, { targetExe = null, searchDirs = null } = {}) {
+export function restoreShortcutTakeover(configStore, { targetExe = null, searchDirs = null, shortcutPath = null } = {}) {
   if (process.platform !== 'win32') {
     return getShortcutTakeoverStatus(configStore, { targetExe, searchDirs, forceRefresh: true });
   }
@@ -342,6 +362,55 @@ export function restoreShortcutTakeover(configStore, { targetExe = null, searchD
   const backupEntries = configStore?.data?.shortcutBackup?.entries || {};
   const mutations = [];
   const handled = new Set();
+
+  if (shortcutPath) {
+    const targetKey = String(shortcutPath).toLowerCase();
+    const orig = backupEntries[targetKey];
+    if (orig?.path && fs.existsSync(orig.path)) {
+      handled.add(targetKey);
+      mutations.push({
+        path: orig.path,
+        targetPath: orig.targetPath,
+        arguments: orig.arguments || '',
+        workingDirectory: orig.workingDirectory || path.dirname(orig.targetPath),
+        iconLocation: orig.iconLocation || `${orig.targetPath},0`,
+        windowStyle: orig.windowStyle || 1,
+      });
+    } else {
+      const discovered = discoverAntigravityShortcuts({ targetExe: resolvedExe, searchDirs });
+      const sc = discovered.find((item) => item.path.toLowerCase() === targetKey);
+      if (sc?.takenOver) {
+        const parsed = parseTakenOverFromArgs(sc.arguments);
+        if (parsed?.targetPath) {
+          mutations.push({
+            path: sc.path,
+            targetPath: parsed.targetPath,
+            arguments: parsed.arguments || '',
+            workingDirectory: sc.workingDirectory || path.dirname(parsed.targetPath),
+            iconLocation: sc.iconLocation || `${parsed.targetPath},0`,
+            windowStyle: sc.windowStyle || 1,
+          });
+        }
+      }
+    }
+
+    applyShortcutMutations(mutations);
+    const nextEntries = { ...backupEntries };
+    delete nextEntries[targetKey];
+    if (Object.keys(nextEntries).length > 0) {
+      configStore?.update({
+        shortcutBackup: {
+          ...(configStore?.data?.shortcutBackup || {}),
+          enabled: true,
+          entries: nextEntries,
+        },
+      });
+    } else {
+      configStore?.update({ shortcutBackup: null });
+    }
+    invalidateShortcutStatusCache();
+    return getShortcutTakeoverStatus(configStore, { targetExe: resolvedExe, searchDirs, forceRefresh: true });
+  }
 
   for (const [key, orig] of Object.entries(backupEntries)) {
     if (!orig?.path || !fs.existsSync(orig.path)) continue;

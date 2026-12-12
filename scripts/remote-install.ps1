@@ -1,6 +1,7 @@
 param(
     [switch]$Uninstall,
-    [switch]$LogonAutostart
+    [switch]$LogonAutostart,
+    [switch]$OnDemand
 )
 $ErrorActionPreference = 'Stop'
 
@@ -29,6 +30,7 @@ try {
     $installArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $InstallScript)
     if ($Uninstall) { $installArgs += '-Uninstall' }
     if ($LogonAutostart) { $installArgs += '-LogonAutostart' }
+    if ($OnDemand) { $installArgs += '-OnDemand' }
     & powershell.exe @installArgs
 } finally {
     if (Test-Path $TmpDir) {

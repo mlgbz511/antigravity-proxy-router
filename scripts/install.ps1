@@ -1,6 +1,7 @@
 ﻿param(
     [switch]$Uninstall,
-    [switch]$LogonAutostart
+    [switch]$LogonAutostart,  # kept for compatibility (now the default)
+    [switch]$OnDemand         # legacy: no logon autostart, daemon exits 45s after client closes
 )
 $ErrorActionPreference = 'Stop'
 $pluginName = 'antigravity-proxy-router'
@@ -129,15 +130,16 @@ if (Test-Path $daemonScript) {
         Start-Sleep -Milliseconds 400
         & $daemonScript -Action start
 
-        if ($LogonAutostart) {
+        if (-not $OnDemand) {
             & $daemonScript -Action enable-autostart | Out-Null
             $cfgBody = '{"connectionMode":"custom","options":{"autoExitWithClient":false,"dllPatchDesired":true}}'
             Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/config' -Method Post -ContentType 'application/json' -Body $cfgBody -TimeoutSec 5 | Out-Null
             Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/takeover' -Method Post -ContentType 'application/json' -Body '{"target":"settings","action":"enable"}' -TimeoutSec 5 | Out-Null
+            Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/takeover' -Method Post -ContentType 'application/json' -Body '{"target":"shortcut","action":"enable"}' -TimeoutSec 10 | Out-Null
             if (Test-Path (Join-Path $dst 'assets\bin\version.dll')) {
                 Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/dll-patch' -Method Post -ContentType 'application/json' -Body '{"action":"enable"}' -TimeoutSec 5 | Out-Null
             }
-            Write-Host "[OK] Auto-configured (LogonAutostart): daemon started, connectionMode=custom, settings.json & version.dll taken over"
+            Write-Host "[OK] Auto-configured (Resident): Task Scheduler logon autostart, no auto-exit; settings.json, shortcuts & version.dll taken over"
         } else {
             try { & $daemonScript -Action disable-autostart | Out-Null } catch {}
             $cfgBody = '{"connectionMode":"custom","options":{"autoExitWithClient":true,"dllPatchDesired":true}}'

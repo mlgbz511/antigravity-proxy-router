@@ -54,7 +54,7 @@ try {
     if ($runProp -and $runProp.AntigravityProxyRouter -and $approvedProp -and $approvedProp.AntigravityProxyRouter -is [byte[]] -and $approvedProp.AntigravityProxyRouter.Length -ge 1) {
         if (($approvedProp.AntigravityProxyRouter[0] -band 1) -eq 1) {
             & $daemonScript -Action enable-autostart | Out-Null
-            Write-Host "[OK] Repaired Windows StartupApproved autostart block"
+            Write-Host "[OK] Migrated/repaired Windows logon autostart (Task Scheduler)"
         }
     }
 } catch {

@@ -15,10 +15,12 @@ import { connectDirect, connectViaSocks5, connectViaHttpProxy, probeUpstream } f
 import { HealthMonitor } from '../src/health-monitor.mjs';
 import { ProxyServer } from '../src/proxy-server.mjs';
 import { SettingsManager, parseJsonc } from '../src/settings-manager.mjs';
-import { DaemonManager, parseStartupApprovedHex, isStartupApprovedDisabledHex } from '../src/daemon-manager.mjs';
+import { DaemonManager, parseStartupApprovedHex, isStartupApprovedDisabledHex, parseTaskQuery } from '../src/daemon-manager.mjs';
 import {
   parseShortcutArgs,
+  classifyShortcutLocation,
   discoverAntigravityShortcuts,
+  getShortcutTakeoverStatus,
   enableShortcutTakeover,
   restoreShortcutTakeover,
 } from '../src/shortcut-manager.mjs';
@@ -1161,6 +1163,98 @@ $s2.Save()
   }
 });
 
+test('shortcut-manager: classifyShortcutLocation and per-shortcut takeover/restore', async () => {
+  assert.equal(classifyShortcutLocation('D:\\桌面\\Antigravity.lnk'), '桌面');
+  assert.equal(classifyShortcutLocation('C:\\Users\\Test\\Desktop\\Antigravity.lnk'), '桌面');
+  assert.equal(classifyShortcutLocation('C:\\Users\\Test\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Antigravity.lnk'), '开始菜单');
+  assert.equal(classifyShortcutLocation('C:\\Users\\Test\\AppData\\Roaming\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar\\Antigravity.lnk'), '任务栏');
+  assert.equal(classifyShortcutLocation('D:\\Apps\\Antigravity.lnk'), '其他');
+
+  if (process.platform !== 'win32') return;
+
+  const { execFileSync } = await import('node:child_process');
+  const tmpDir = makeTmpDir();
+  const dataDir = path.join(tmpDir, 'data');
+  const desktopDir = path.join(tmpDir, '桌面');
+  const startMenuDir = path.join(tmpDir, 'Start Menu', 'Programs');
+  fs.mkdirSync(desktopDir, { recursive: true });
+  fs.mkdirSync(startMenuDir, { recursive: true });
+
+  const fakeExe = path.join(tmpDir, 'Antigravity.exe');
+  fs.writeFileSync(fakeExe, 'stub', 'utf8');
+
+  const deskLnk = path.join(desktopDir, 'Antigravity.lnk');
+  const startLnk = path.join(startMenuDir, 'Antigravity.lnk');
+
+  const createScript = `
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$sh = New-Object -ComObject WScript.Shell
+$s1 = $sh.CreateShortcut('${deskLnk.replace(/'/g, "''")}')
+$s1.TargetPath = '${fakeExe.replace(/'/g, "''")}'
+$s1.Arguments = '--remote-debugging-port=9222'
+$s1.Save()
+$s2 = $sh.CreateShortcut('${startLnk.replace(/'/g, "''")}')
+$s2.TargetPath = '${fakeExe.replace(/'/g, "''")}'
+$s2.Arguments = '--remote-debugging-address=127.0.0.1'
+$s2.Save()
+`;
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(createScript, 'utf16le').toString('base64')], { windowsHide: true });
+
+  try {
+    const store = new ConfigStore(dataDir);
+    const searchDirs = [desktopDir, startMenuDir];
+
+    const stInitial = getShortcutTakeoverStatus(store, { targetExe: fakeExe, searchDirs, forceRefresh: true });
+    assert.equal(stInitial.totalCount, 2);
+    assert.equal(stInitial.shortcuts.find((s) => s.path.toLowerCase() === deskLnk.toLowerCase())?.location, '桌面');
+    assert.equal(stInitial.shortcuts.find((s) => s.path.toLowerCase() === startLnk.toLowerCase())?.location, '开始菜单');
+
+    const stDeskOnly = enableShortcutTakeover(store, {
+      dataDir,
+      targetExe: fakeExe,
+      searchDirs,
+      shortcutPath: deskLnk,
+    });
+    assert.equal(stDeskOnly.takenOver, false);
+    assert.equal(stDeskOnly.partial, true);
+    assert.equal(stDeskOnly.takenOverCount, 1);
+    assert.ok(store.data.shortcutBackup?.entries?.[deskLnk.toLowerCase()]);
+    assert.equal(store.data.shortcutBackup?.entries?.[startLnk.toLowerCase()], undefined);
+
+    const stBoth = enableShortcutTakeover(store, {
+      dataDir,
+      targetExe: fakeExe,
+      searchDirs,
+      shortcutPath: startLnk,
+    });
+    assert.equal(stBoth.takenOver, true);
+    assert.equal(stBoth.takenOverCount, 2);
+    assert.ok(store.data.shortcutBackup?.entries?.[deskLnk.toLowerCase()]);
+    assert.ok(store.data.shortcutBackup?.entries?.[startLnk.toLowerCase()]);
+
+    const stAfterRestoreOne = restoreShortcutTakeover(store, {
+      targetExe: fakeExe,
+      searchDirs,
+      shortcutPath: deskLnk,
+    });
+    assert.equal(stAfterRestoreOne.partial, true);
+    assert.equal(stAfterRestoreOne.takenOverCount, 1);
+    assert.equal(store.data.shortcutBackup?.entries?.[deskLnk.toLowerCase()], undefined);
+    assert.ok(store.data.shortcutBackup?.entries?.[startLnk.toLowerCase()]);
+
+    const stAfterRestoreLast = restoreShortcutTakeover(store, {
+      targetExe: fakeExe,
+      searchDirs,
+      shortcutPath: startLnk,
+    });
+    assert.equal(stAfterRestoreLast.takenOver, false);
+    assert.equal(stAfterRestoreLast.takenOverCount, 0);
+    assert.equal(store.data.shortcutBackup, null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('dllPatchDesired respects manual disable and autoHeal marks needsRestart when client running', async () => {
   const dataDir = makeTmpDir();
   const installDir = makeTmpDir();
@@ -1236,6 +1330,167 @@ test('autoExitWithClient triggers daemon exit after grace period when client abs
     assert.equal(autoExited, true);
   } finally {
     await app.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('daemon-manager: parseTaskQuery handles enabled/disabled XML and autostart-on disables autoExitWithClient', async () => {
+  const enabledXml = `<?xml version="1.0" encoding="UTF-16"?>
+<Task>
+  <Settings><Enabled>true</Enabled></Settings>
+  <Actions><Exec><Command>C:\\WINDOWS\\System32\\wscript.exe</Command><Arguments>//B //Nologo &quot;C:\\data\\start-hidden.vbs&quot;</Arguments></Exec></Actions>
+</Task>`;
+  assert.equal(
+    parseTaskQuery(enabledXml),
+    '[task] C:\\WINDOWS\\System32\\wscript.exe //B //Nologo "C:\\data\\start-hidden.vbs"'
+  );
+
+  const disabledXml = enabledXml.replace('<Enabled>true</Enabled>', '<Enabled>false</Enabled>');
+  assert.equal(parseTaskQuery(disabledXml), null);
+  assert.equal(parseTaskQuery('<Task><Actions></Actions></Task>'), null);
+
+  const dataDir = makeTmpDir();
+  let runValue = null;
+  const app = createApp({
+    dataDir,
+    settingsPath: path.join(dataDir, 'settings.json'),
+    envAdapter: { get: () => null, set: () => {}, broadcast: () => {} },
+    pacAdapter: { getAutoConfigUrl: () => null, setAutoConfigUrl: () => {}, clearAutoConfigUrl: () => {} },
+    registryAdapter: {
+      getRunEntry: () => runValue,
+      setRunEntry: (cmd) => { runValue = cmd; },
+      deleteRunEntry: () => { runValue = null; },
+    },
+    geoLookupFn: async () => ({ country: 'US', exitIp: '1.2.3.4' }),
+    google204Fn: async () => ({ ok: true, latencyMs: 15 }),
+    speedTestFn: async () => ({ downloadMbps: 10, uploadMbps: 5 }),
+    isDaemonProcess: true,
+    autoHealDll: false,
+    controlPort: 0,
+    disableBridge: true,
+  });
+  app.configStore.updateOptions({ autoExitWithClient: true });
+
+  try {
+    const { webAddr } = await app.start({ proxyPort: 0, webPort: 0 });
+    const res = await fetch(`http://127.0.0.1:${webAddr.port}/api/daemon`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'autostart-on' }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.daemon.autostartEnabled, true);
+    assert.equal(body.config.options.autoExitWithClient, false);
+  } finally {
+    await app.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('daemon-manager: ProxyServer.close() destroys open sockets and exits promptly', async () => {
+  const dataDir = makeTmpDir();
+  const store = new ConfigStore(dataDir);
+  const health = new HealthMonitor(store, {
+    geoLookupFn: async () => ({ country: 'US', exitIp: '1.2.3.4' }),
+    google204Fn: async () => ({ ok: true, latencyMs: 10 }),
+    speedTestFn: async () => ({ downloadMbps: 10, uploadMbps: 5 }),
+  });
+  const proxy = new ProxyServer(store, health);
+  const addr = await proxy.listen(0, '127.0.0.1');
+  const sock = net.connect(addr.port, '127.0.0.1');
+  sock.on('error', () => {});
+  await new Promise((resolve) => sock.once('connect', resolve));
+
+  try {
+    const startMs = Date.now();
+    await proxy.close();
+    const elapsedMs = Date.now() - startMs;
+    assert.equal(proxy.isListening, false);
+    assert.ok(elapsedMs < 1000, `ProxyServer.close() took ${elapsedMs}ms (expected < 1000ms)`);
+  } finally {
+    try { sock.destroy(); } catch {}
+    health.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('daemon-manager: HealthMonitor boot recovery retries until upstream comes online then stops', async () => {
+  const dataDir = makeTmpDir();
+  const store = new ConfigStore(dataDir);
+  store.update({ connectionMode: 'custom' });
+  store.updateOptions({ strictGeoGuard: true, allowedCountries: ['US'] });
+
+  let calls = 0;
+  const health = new HealthMonitor(store, {
+    geoLookupFn: async () => {
+      calls += 1;
+      if (calls === 1) return { ok: false, error: 'ECONNREFUSED' };
+      return { ok: true, country: 'US', exitIp: '1.2.3.4', latencyMs: 40 };
+    },
+    recoveryDelaysMs: [30, 60],
+  });
+
+  try {
+    health.start();
+    await new Promise((r) => setTimeout(r, 140));
+    const active = store.getActiveProxy();
+    assert.equal(health.getStatus(active.id).status, 'connected');
+    assert.equal(health.isBlocked(), false);
+    assert.equal(calls, 2);
+
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(calls, 2);
+  } finally {
+    health.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('daemon-manager: HealthMonitor ensureReadyForTraffic coalesces on-demand recovery and preserves strict geo_blocked', async () => {
+  const dataDir = makeTmpDir();
+  const store = new ConfigStore(dataDir);
+  store.update({ connectionMode: 'custom' });
+  store.updateOptions({ strictGeoGuard: true, geoPolicyMode: 'whitelist', allowedCountries: ['US'] });
+
+  let mode = 'down';
+  let calls = 0;
+  const health = new HealthMonitor(store, {
+    geoLookupFn: async () => {
+      calls += 1;
+      if (mode === 'down') return { ok: false, error: 'ECONNREFUSED' };
+      if (mode === 'cn') return { ok: true, country: 'CN', exitIp: '5.6.7.8', latencyMs: 30 };
+      return { ok: true, country: 'US', exitIp: '1.2.3.4', latencyMs: 35 };
+    },
+    unavailableRetryMs: 15,
+    geoBlockedRetryMs: 15000,
+  });
+
+  try {
+    await health.checkAll({ forceAll: true });
+    assert.equal(health.isBlocked(), true);
+    assert.equal(calls, 1);
+
+    await new Promise((r) => setTimeout(r, 25));
+    mode = 'us';
+    const [b1, b2] = await Promise.all([
+      health.ensureReadyForTraffic(),
+      health.ensureReadyForTraffic(),
+    ]);
+    assert.equal(b1, false);
+    assert.equal(b2, false);
+    assert.equal(calls, 2);
+    assert.equal(health.getStatus(store.getActiveProxy().id).status, 'connected');
+
+    mode = 'cn';
+    await health.checkAll({ forceAll: true });
+    assert.equal(calls, 3);
+    assert.equal(health.getStatus(store.getActiveProxy().id).status, 'geo_blocked');
+    const stillBlocked = await health.ensureReadyForTraffic();
+    assert.equal(stillBlocked, true);
+    assert.equal(calls, 3);
+  } finally {
+    health.stop();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

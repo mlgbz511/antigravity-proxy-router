@@ -93,6 +93,7 @@ export class ProxyServer {
   #httpServer = null;
   #logs = [];
   #activeConnections = new Map();
+  #clientSockets = new Set();
   #listening = false;
   #listenError = null;
   #totalUpBytes = 0;
@@ -266,8 +267,12 @@ export class ProxyServer {
     server.on('connect', async (req, clientSock, head) => {
       const { host: targetHost, port: targetPort } = parseHostPort(req.url, 443);
       const start = Date.now();
-      const geoBlocked = this.#healthMonitor ? this.#healthMonitor.isBlocked() : false;
-      const route = resolveRoute(targetHost, this.#configStore.data, geoBlocked);
+      let geoBlocked = this.#healthMonitor ? this.#healthMonitor.isBlocked() : false;
+      let route = resolveRoute(targetHost, this.#configStore.data, geoBlocked);
+      if (route.action === 'BLOCKED' && this.#healthMonitor?.ensureReadyForTraffic) {
+        geoBlocked = await this.#healthMonitor.ensureReadyForTraffic();
+        route = resolveRoute(targetHost, this.#configStore.data, geoBlocked);
+      }
 
       if (route.action === 'BLOCKED') {
         this.#addLog({
@@ -372,8 +377,12 @@ export class ProxyServer {
       const targetHost = targetUrl.hostname;
       const targetPort = parseInt(targetUrl.port, 10) || (targetUrl.protocol === 'https:' ? 443 : 80);
       const start = Date.now();
-      const geoBlocked = this.#healthMonitor ? this.#healthMonitor.isBlocked() : false;
-      const route = resolveRoute(targetHost, this.#configStore.data, geoBlocked);
+      let geoBlocked = this.#healthMonitor ? this.#healthMonitor.isBlocked() : false;
+      let route = resolveRoute(targetHost, this.#configStore.data, geoBlocked);
+      if (route.action === 'BLOCKED' && this.#healthMonitor?.ensureReadyForTraffic) {
+        geoBlocked = await this.#healthMonitor.ensureReadyForTraffic();
+        route = resolveRoute(targetHost, this.#configStore.data, geoBlocked);
+      }
 
       if (route.action === 'BLOCKED') {
         this.#addLog({
@@ -538,8 +547,12 @@ export class ProxyServer {
         clientSock.removeListener('data', onData);
 
         const start = Date.now();
-        const geoBlocked = this.#healthMonitor ? this.#healthMonitor.isBlocked() : false;
-        const route = resolveRoute(targetHost, this.#configStore.data, geoBlocked);
+        let geoBlocked = this.#healthMonitor ? this.#healthMonitor.isBlocked() : false;
+        let route = resolveRoute(targetHost, this.#configStore.data, geoBlocked);
+        if (route.action === 'BLOCKED' && this.#healthMonitor?.ensureReadyForTraffic) {
+          geoBlocked = await this.#healthMonitor.ensureReadyForTraffic();
+          route = resolveRoute(targetHost, this.#configStore.data, geoBlocked);
+        }
 
         if (route.action === 'BLOCKED') {
           this.#addLog({
@@ -637,6 +650,8 @@ export class ProxyServer {
 
     return new Promise((resolve, reject) => {
       this.#netServer = net.createServer((clientSock) => {
+        this.#clientSockets.add(clientSock);
+        clientSock.once('close', () => this.#clientSockets.delete(clientSock));
         clientSock.once('error', () => {
           if (!clientSock.destroyed) clientSock.destroy();
         });
@@ -694,13 +709,34 @@ export class ProxyServer {
     }
     this.#uploadBps = 0;
     this.#downloadBps = 0;
+    this.#listening = false;
+    for (const conn of this.#activeConnections.values()) {
+      try { conn.closeFn?.(); } catch {}
+    }
+    this.#activeConnections.clear();
+    for (const sock of this.#clientSockets) {
+      try {
+        if (!sock.destroyed) sock.destroy();
+      } catch {}
+    }
+    this.#clientSockets.clear();
+    try { this.#httpServer?.closeAllConnections?.(); } catch {}
+
     return new Promise((resolve) => {
-      this.#listening = false;
       if (!this.#netServer) return resolve();
-      this.#netServer.close(() => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
         this.#netServer = null;
         this.#httpServer = null;
         resolve();
+      };
+      const timer = setTimeout(done, 1500);
+      timer.unref?.();
+      this.#netServer.close(() => {
+        clearTimeout(timer);
+        done();
       });
     });
   }

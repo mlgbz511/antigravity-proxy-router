@@ -34,9 +34,37 @@ function stopAntigravityProcesses() {
 }
 
 async function ensureDaemonReady(dataDir) {
-  const existing = await probeControlEndpoint(CONTROL_HOST, CONTROL_PORT, 350);
+  let existing = await probeControlEndpoint(CONTROL_HOST, CONTROL_PORT, 350);
   if (existing && existing.proxyListening) {
     return { started: false, pid: existing.pid };
+  }
+
+  if (existing && !existing.proxyListening) {
+    const bootWaitDeadline = Date.now() + 1000;
+    while (Date.now() < bootWaitDeadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      const probe = await probeControlEndpoint(CONTROL_HOST, CONTROL_PORT, 250);
+      if (probe?.proxyListening) {
+        return { started: false, pid: probe.pid };
+      }
+      if (!probe) {
+        existing = null;
+        break;
+      }
+    }
+    if (existing?.pid) {
+      if (process.platform === 'win32') {
+        try {
+          execFileSync('taskkill.exe', ['/F', '/PID', String(existing.pid)], {
+            windowsHide: true,
+            timeout: 3000,
+            stdio: 'ignore',
+          });
+        } catch {}
+      }
+      appendLog(dataDir, `Killed zombie daemon pid=${existing.pid}`);
+      existing = null;
+    }
   }
 
   if (!existing) {
@@ -51,7 +79,7 @@ async function ensureDaemonReady(dataDir) {
     child.unref();
   }
 
-  const deadline = Date.now() + 2500;
+  const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 100));
     const probe = await probeControlEndpoint(CONTROL_HOST, CONTROL_PORT, 250);
@@ -59,7 +87,7 @@ async function ensureDaemonReady(dataDir) {
       return { started: !existing, pid: probe.pid };
     }
   }
-  appendLog(dataDir, 'Timed out waiting 2500ms for daemon proxyListening; launching client anyway.');
+  appendLog(dataDir, 'Timed out waiting 5000ms for daemon proxyListening; launching client anyway.');
   return { started: !existing, pid: null };
 }
 

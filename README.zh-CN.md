@@ -7,7 +7,7 @@
 ## 核心特性
 
 - **底层透明接管（`version.dll` + 3 层抗更新自愈）**：无需 Proxifier、无需 TUN 模式、无需修改系统环境变量，直接接管 Antigravity 前端与 `language_server` 后端流量；支持启动前补全、Daemon 目录 `fs.watch` 实时恢复及 Sidecar 兜底
-- **快捷方式随动启动 + 自动退出守护**：默认不添加 Windows 开机自启（不在任务管理器「启动应用」残留 `wscript.exe`）；点击 Antigravity 快捷方式时第 0 秒拉起网关并校验 DLL，客户端退出 45 秒后守护进程自动退出
+- **计划任务登录自启（Task Scheduler）+ 后台常驻守护**：默认通过 Windows 计划任务在登录后静默拉起守护进程（不写入 `HKCU\Run`，不在任务管理器「启动应用」残留 `wscript.exe` 条目）；即便由其他外部程序直接启动 `Antigravity.exe` 也能第 0 秒走代理，同时保留快捷方式随动启动作为补充
 - **内置浏览器白名单 PAC**：支持 `AutoConfigURL` PAC 规则分流
 - **多代理管理**：支持上游代理健康检查、真连接延迟探测与故障自动切换
 - **域名分流**：内置 Antigravity / Google 常用域名规则，支持未知域名实时捕获与一键加规则
@@ -16,13 +16,13 @@
 
 ## 一键安装（Windows）
 
-在 PowerShell 中运行以下命令，将自动完成插件安装、重启守护进程、开启 `custom` 分流模式，并自动接管 `settings.json`、Antigravity 快捷方式随动启动（客户端退出 45 秒后自动关闭守护，无开机自启残留）与 `version.dll`：
+在 PowerShell 中运行以下命令，将自动完成插件安装、重启守护进程、配置计划任务登录自启与常驻守护（不在任务管理器「启动应用」残留 `wscript.exe`），开启 `custom` 分流模式，并自动接管 `settings.json`、Antigravity 快捷方式与 `version.dll`：
 
 ```powershell
 irm https://raw.githubusercontent.com/mlgbz511/antigravity-proxy-router/main/scripts/remote-install.ps1 | iex
 ```
 
-或从本地仓库安装（如需改回 Windows 登录开机自启，可追加 `-LogonAutostart`）：
+或从本地仓库安装（如希望仅在通过快捷方式启动时按需拉起、并在客户端退出 45 秒后自动关闭守护，可追加 `-OnDemand`）：
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1

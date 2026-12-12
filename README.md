@@ -7,7 +7,7 @@ Domain-aware proxy router and Geo-Guard gateway for Antigravity on Windows, repl
 ## Features
 
 - **Transparent `version.dll` Takeover + 3-Layer Auto-Heal** — intercepts Antigravity frontend & `language_server` backend traffic without Proxifier, TUN mode, or environment variable hacks (powered by `yuaotian/antigravity-proxy`, BSD-2-Clause), with pre-launch check, real-time `fs.watch` recovery, and Sidecar fallback after client updates
-- **Shortcut Launcher & Auto-Exit Daemon** — no Windows logon autostart (`wscript.exe` in Startup Apps) required by default; clicking Antigravity shortcuts ensures `version.dll` + `:17890` are ready at second 0, and the daemon exits cleanly 45s after Antigravity closes
+- **Task Scheduler Logon Autostart + Resident Daemon** — silently starts the background daemon at Windows logon via Task Scheduler (no `HKCU\Run` entry and no unfamiliar `wscript.exe` in Task Manager Startup Apps); ensures `:17890` + `version.dll` are ready at second 0 even when external tools launch `Antigravity.exe` directly, with shortcut takeover kept as an extra safeguard
 - **Built-in Browser PAC Whitelist** — optional `AutoConfigURL` PAC takeover for domain-split routing in the IDE browser
 - **Multi-proxy Management** — health checking, latency probing, and auto-switch
 - **Domain-based Split Routing** — preset Antigravity & Google domains with real-time unknown domain capture
@@ -16,13 +16,13 @@ Domain-aware proxy router and Geo-Guard gateway for Antigravity on Windows, repl
 
 ## One-Click Install (Windows)
 
-Run in PowerShell (auto-installs plugin, restarts daemon, enables `custom` mode, and applies `settings.json`, Antigravity shortcut launcher, 45s auto-exit, and `version.dll` takeover — with zero Windows logon autostart):
+Run in PowerShell (auto-installs plugin, restarts daemon, registers Task Scheduler logon autostart for resident mode with zero `wscript.exe` Startup Apps clutter, enables `custom` mode, and applies `settings.json`, shortcut launcher, and `version.dll` takeover):
 
 ```powershell
 irm https://raw.githubusercontent.com/mlgbz511/antigravity-proxy-router/main/scripts/remote-install.ps1 | iex
 ```
 
-Or from a local clone (pass `-LogonAutostart` if you prefer permanent Windows logon autostart instead of shortcut-driven launch):
+Or from a local clone (pass `-OnDemand` if you prefer no logon autostart and 45s auto-exit when launching only via shortcuts):
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1

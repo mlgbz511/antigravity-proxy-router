@@ -643,6 +643,57 @@
     border-top: 1px solid var(--border);
   }
 
+  .shortcut-list {
+    padding: 4px 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    background: var(--bg-elevated);
+    border-top: 1px solid var(--border);
+  }
+  .shortcut-list + .tg-row {
+    border-top: 1px solid var(--border);
+  }
+  .shortcut-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-surface);
+  }
+  .shortcut-item-main {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .shortcut-item-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .shortcut-item-name {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .shortcut-item-path {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .toolbar {
     padding: 8px 12px;
     border-top: 1px solid var(--border);
@@ -915,19 +966,20 @@
             </div>
             <button id="shortcut-takeover-btn" class="btn btn-sm" type="button">接管</button>
           </div>
+          <div id="shortcut-list" class="shortcut-list hidden"></div>
 
           <div class="tg-row" id="opt-autoexit" role="checkbox" aria-checked="false" tabindex="0">
             <span class="check-box" id="chk-autoexit"></span>
             <div class="tg-row-main">
               <span class="tg-row-label">Antigravity 退出后自动关闭后台守护</span>
-              <div class="tg-row-sub">无常驻残留；等待 45 秒确认客户端未重启后自动退出</div>
+              <div class="tg-row-sub">仅适合只用快捷方式启动；其他程序直接拉起 exe 时前 ~20 秒会断网</div>
             </div>
           </div>
 
           <div class="tg-row" id="opt-autostart" role="checkbox" aria-checked="false" tabindex="0">
             <span class="check-box" id="chk-autostart"></span>
             <div class="tg-row-main">
-              <span class="tg-row-label">Windows 登录自启</span>
+              <span class="tg-row-label">Windows 登录自启（计划任务）</span>
               <div id="autostart-sub" class="tg-row-sub"></div>
             </div>
           </div>
@@ -1108,6 +1160,7 @@
   let logFilterText = '';
   let dllPatchBusy = false;
   let dllPatchNotice = null;
+  let shortcutBusy = false;
 
   const $ = (id) => document.getElementById(id);
 
@@ -1260,12 +1313,13 @@
 
     const daemonWarn = $('daemon-warn-banner');
     const isTakenOver = Boolean(state.dllPatch?.enabled || state.takeover?.settingsTakenOver);
+    const hasAutoLaunch = Boolean(state.daemon?.autostartEnabled);
     if (daemonWarn) {
-      if (isTakenOver && (!state.daemon?.running || !state.daemon?.autostartEnabled)) {
+      if (isTakenOver && (!state.daemon?.running || !hasAutoLaunch)) {
         daemonWarn.classList.remove('hidden');
         daemonWarn.textContent = !state.daemon?.running
           ? '客户端已接管但后台守护未运行，请点击「启动常驻」或在关闭客户端前先「还原」接管，否则下次启动将无法联网。'
-          : '客户端已接管但未开启「Windows 登录自启」，重启电脑后直接打开客户端将无法联网，建议开启自启。';
+          : '客户端已接管但未开启「Windows 登录自启」，重启电脑后或其他程序直接拉起客户端时将无法联网，建议开启。';
       } else {
         daemonWarn.classList.add('hidden');
       }
@@ -1390,25 +1444,61 @@
     const sc = state.shortcut || {};
     const scSub = $('shortcut-takeover-sub');
     const scBtn = $('shortcut-takeover-btn');
+    const scList = $('shortcut-list');
     if (scSub && scBtn) {
       if (!sc.supported || !sc.targetExe) {
         scSub.textContent = '未检测到 Antigravity 安装目录';
         scBtn.disabled = true;
       } else if (sc.takenOver) {
-        scSub.innerHTML = `<span style="color:var(--ok)">已接管 ${sc.takenOverCount} 个快捷方式</span> · 无需开机自启，点击图标第 0 秒即走代理`;
-        scBtn.textContent = '还原';
+        scSub.innerHTML = `<span style="color:var(--ok)">已接管全部 ${sc.takenOverCount} 个快捷方式</span> · 点击图标第 0 秒即走代理`;
+        scBtn.textContent = '全部还原';
         scBtn.className = 'btn btn-sm btn-danger';
-        scBtn.disabled = false;
+        scBtn.disabled = shortcutBusy;
       } else if (sc.partial) {
-        scSub.innerHTML = `<span style="color:var(--warn)">部分接管 (${sc.takenOverCount}/${sc.totalCount})</span> · 点击接管全部快捷方式`;
-        scBtn.textContent = '接管';
+        scSub.innerHTML = `<span style="color:var(--warn)">部分接管 (${sc.takenOverCount}/${sc.totalCount})</span> · 从已接管入口启动会自动拉起守护`;
+        scBtn.textContent = '接管全部';
         scBtn.className = 'btn btn-sm btn-primary';
-        scBtn.disabled = false;
+        scBtn.disabled = shortcutBusy;
       } else {
         scSub.textContent = `未接管（发现 ${sc.totalCount || 0} 个快捷方式，接管后点击图标自动拉起守护）`;
-        scBtn.textContent = '接管';
+        scBtn.textContent = '接管全部';
         scBtn.className = 'btn btn-sm btn-primary';
-        scBtn.disabled = (sc.totalCount || 0) === 0;
+        scBtn.disabled = shortcutBusy || (sc.totalCount || 0) === 0;
+      }
+    }
+    if (scList) {
+      if (Array.isArray(sc.shortcuts) && sc.shortcuts.length > 0) {
+        scList.classList.remove('hidden');
+        scList.innerHTML = sc.shortcuts.map((item) => {
+          const loc = escapeHtml(item.location || '快捷方式');
+          const statusCls = item.takenOver ? 'badge ok' : 'badge warn';
+          const statusText = item.takenOver ? '已接管' : '未接管';
+          const btnAction = item.takenOver ? 'restore' : 'enable';
+          const btnText = item.takenOver ? '还原' : '接管';
+          const btnCls = item.takenOver ? 'btn btn-sm btn-danger' : 'btn btn-sm btn-primary';
+          return `
+            <div class="shortcut-item">
+              <div class="shortcut-item-main">
+                <div class="shortcut-item-top">
+                  <span class="badge">${loc}</span>
+                  <span class="${statusCls}">${statusText}</span>
+                  <span class="shortcut-item-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+                </div>
+                <div class="shortcut-item-path" title="${escapeHtml(item.path)}">${escapeHtml(item.path)}</div>
+              </div>
+              <button
+                class="${btnCls}"
+                type="button"
+                data-shortcut-path="${escapeHtml(item.path)}"
+                data-shortcut-action="${btnAction}"
+                ${shortcutBusy ? 'disabled' : ''}
+              >${btnText}</button>
+            </div>
+          `;
+        }).join('');
+      } else {
+        scList.classList.add('hidden');
+        scList.innerHTML = '';
       }
     }
 
@@ -1420,7 +1510,9 @@
       if (dm.autostartBlockedByWindows) {
         autoSub.innerHTML = '<span style="color:var(--warn)">已被 Windows 启动项管理禁用，点击重新勾选即可修复</span>';
       } else if (autoChecked) {
-        autoSub.textContent = '已启用（Windows 登录后后台静默启动）';
+        autoSub.textContent = '已启用（计划任务，登录后静默常驻；不占用「启动应用」条目）';
+      } else if (sc.takenOverCount > 0) {
+        autoSub.innerHTML = '<span style="color:var(--warn)">未启用：其他程序直接启动 Antigravity.exe 时将无代理，建议开启</span>';
       } else {
         autoSub.textContent = '未启用';
       }
@@ -1965,8 +2057,9 @@
   });
   $('shortcut-takeover-btn')?.addEventListener('click', async () => {
     const btn = $('shortcut-takeover-btn');
-    if (btn.disabled) return;
+    if (shortcutBusy || btn.disabled) return;
     const action = state.shortcut?.takenOver ? 'restore' : 'enable';
+    shortcutBusy = true;
     btn.disabled = true;
     btn.textContent = action === 'restore' ? '还原中...' : '接管中...';
     try {
@@ -1975,7 +2068,26 @@
     } catch (err) {
       $('shortcut-takeover-sub').innerHTML = `<span style="color:var(--danger)">操作失败: ${escapeHtml(err?.message || '请求超时')}</span>`;
     } finally {
-      btn.disabled = false;
+      shortcutBusy = false;
+      renderGuardTab();
+    }
+  });
+  $('shortcut-list')?.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-shortcut-path]');
+    if (!btn || shortcutBusy || btn.disabled) return;
+    const shortcutPath = btn.dataset.shortcutPath;
+    const action = btn.dataset.shortcutAction || 'enable';
+    shortcutBusy = true;
+    btn.disabled = true;
+    btn.textContent = action === 'restore' ? '还原中...' : '接管中...';
+    try {
+      state = await api('/api/takeover', 'POST', { target: 'shortcut', action, path: shortcutPath });
+      renderAll();
+    } catch (err) {
+      $('shortcut-takeover-sub').innerHTML = `<span style="color:var(--danger)">操作失败: ${escapeHtml(err?.message || '请求超时')}</span>`;
+    } finally {
+      shortcutBusy = false;
+      renderGuardTab();
     }
   });
   $('opt-autoexit')?.addEventListener('click', async () => {

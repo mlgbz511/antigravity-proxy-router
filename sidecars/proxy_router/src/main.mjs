@@ -523,6 +523,11 @@ export function createApp({
           }
         } else if (action === 'autostart-on') {
           daemonManager.setAutostart(true);
+          // Resident mode: auto-exit would kill the daemon after the client closes,
+          // leaving direct Antigravity.exe launches (by other apps) without a gateway.
+          if (configStore.data.options?.autoExitWithClient) {
+            configStore.update({ options: { ...configStore.data.options, autoExitWithClient: false } });
+          }
         } else if (action === 'autostart-off') {
           daemonManager.setAutostart(false);
         } else {
@@ -793,8 +798,9 @@ export function createApp({
           if (action === 'enable') pacManager.enableTakeover(controlHost, controlPort, configStore);
           else pacManager.restoreTakeover(controlHost, controlPort, configStore);
         } else if (target === 'shortcut') {
-          if (action === 'enable') enableShortcutTakeover(configStore, { dataDir });
-          else restoreShortcutTakeover(configStore);
+          const shortcutPath = body.path ? String(body.path) : null;
+          if (action === 'enable') enableShortcutTakeover(configStore, { dataDir, shortcutPath });
+          else restoreShortcutTakeover(configStore, { shortcutPath });
         } else {
           return sendJson(res, 400, { error: `Unknown takeover target: ${target}` });
         }
@@ -863,7 +869,7 @@ export function createApp({
 
       // Single-instance guard for --daemon
       if (isDaemonProcess) {
-        const existingDaemon = await probeControlEndpoint(controlHost, controlPort, 800);
+        const existingDaemon = await probeControlEndpoint(controlHost, controlPort, 350);
         if (existingDaemon) {
           return {
             alreadyRunning: true,

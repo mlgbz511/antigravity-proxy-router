@@ -30,6 +30,7 @@ function Get-DaemonIdentity {
 }
 
 function Get-AutostartState {
+    if (Get-ScheduledTask -TaskName 'AntigravityProxyRouter' -ErrorAction SilentlyContinue) { return 'enabled (task)' }
     $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     $approvedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
     $runProp = Get-ItemProperty -Path $runKey -Name 'AntigravityProxyRouter' -ErrorAction SilentlyContinue
@@ -114,14 +115,19 @@ switch ($Action) {
         $vbsContent = "Set sh = CreateObject(`"Wscript.Shell`")`r`nsh.CurrentDirectory = `"$srcDir`"`r`nsh.Run `"`"`"$node`"`" `"`"$mainJs`"`" --daemon`", 0, False`r`n"
         Set-Content -Path $vbsPath -Value $vbsContent -Encoding Unicode
         $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
-        $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-        Set-ItemProperty -Path $runKey -Name 'AntigravityProxyRouter' -Value "`"$wscriptExe`" //B //Nologo `"$vbsPath`""
-        $approvedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
-        if (-not (Test-Path $approvedKey)) { New-Item -ItemType Directory -Path $approvedKey -Force | Out-Null }
-        Set-ItemProperty -Path $approvedKey -Name 'AntigravityProxyRouter' -Value ([byte[]](2,0,0,0,0,0,0,0,0,0,0,0)) -Type Binary
-        Write-Host "[OK] Logon autostart enabled -> $vbsPath"
+        $u = "$env:USERDOMAIN\$env:USERNAME"
+        $a = New-ScheduledTaskAction -Execute $wscriptExe -Argument "//B //Nologo `"$vbsPath`""
+        $t = New-ScheduledTaskTrigger -AtLogOn -User $u
+        $p = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited
+        $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName 'AntigravityProxyRouter' -Description 'Antigravity Proxy Router background daemon' -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null
+        # Remove legacy HKCU\Run entry (shows as unfamiliar wscript.exe in Startup Apps)
+        Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'AntigravityProxyRouter' -ErrorAction SilentlyContinue
+        Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run' -Name 'AntigravityProxyRouter' -ErrorAction SilentlyContinue
+        Write-Host "[OK] Logon autostart enabled (Task Scheduler) -> $vbsPath"
     }
     'disable-autostart' {
+        Unregister-ScheduledTask -TaskName 'AntigravityProxyRouter' -Confirm:$false -ErrorAction SilentlyContinue
         $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
         Remove-ItemProperty -Path $runKey -Name 'AntigravityProxyRouter' -ErrorAction SilentlyContinue
         $approvedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
