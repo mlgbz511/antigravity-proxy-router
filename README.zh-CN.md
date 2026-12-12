@@ -28,6 +28,16 @@ irm https://raw.githubusercontent.com/mlgbz511/antigravity-proxy-router/main/scr
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1
 ```
 
+## 一键修复（故障排查）
+
+当遇到守护进程假死、`:17890` / `:17891` 端口未监听，或 `settings.json` / `version.dll` / 快捷方式接管失效时，可运行内置修复脚本进行自检与恢复（自动清理残留进程、重启守护进程、补全接管状态、迁移旧版 `HKCU\Run` 自启并打开控制台 `http://127.0.0.1:17891/`）：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\antigravity-proxy-router\scripts\repair.ps1"
+```
+
+> **注意**：`scripts/repair.ps1` 依赖同目录下的 `scripts/daemon.ps1`，请保留在原目录中运行，不要单独复制到桌面或其他文件夹。
+
 ## 卸载
 
 ```powershell

@@ -28,6 +28,16 @@ Or from a local clone (pass `-OnDemand` if you prefer no logon autostart and 45s
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1
 ```
 
+## Repair / Troubleshooting
+
+If the daemon hangs, `:17890` / `:17891` stops listening, or `settings.json` / `version.dll` / shortcut takeover becomes out of sync, run the built-in repair script (cleans up stuck daemon processes, restarts the daemon, verifies/repairs takeovers, migrates legacy `HKCU\Run` autostart if blocked, and opens `http://127.0.0.1:17891/`):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\config\plugins\antigravity-proxy-router\scripts\repair.ps1"
+```
+
+> **Note**: `scripts/repair.ps1` depends on `scripts/daemon.ps1` in the same directory—keep it in place rather than copying it out standalone.
+
 ## Uninstall
 
 ```powershell
