@@ -11,6 +11,22 @@ const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUN_REG_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
 const RUN_VALUE_NAME = 'AntigravityProxyRouter';
+const STARTUP_APPROVED_RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run';
+const STARTUP_APPROVED_ENABLED_HEX = '020000000000000000000000';
+
+export function parseStartupApprovedHex(regOutput, valueName = RUN_VALUE_NAME) {
+  if (typeof regOutput !== 'string' || !regOutput) return null;
+  const escaped = valueName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const m = regOutput.match(new RegExp(`${escaped}\\s+REG_BINARY\\s+([0-9a-fA-F]+)`));
+  return m ? m[1].trim() : null;
+}
+
+export function isStartupApprovedDisabledHex(hex) {
+  if (typeof hex !== 'string' || hex.length < 2) return false;
+  const firstByte = parseInt(hex.slice(0, 2), 16);
+  if (Number.isNaN(firstByte)) return false;
+  return (firstByte & 1) === 1;
+}
 
 export function resolveNodeExecutable() {
   const candidates = [
@@ -83,6 +99,7 @@ export function probeControlEndpoint(controlHost = '127.0.0.1', controlPort = 17
 
 function defaultRegistryAdapter() {
   let cachedRun = { at: 0, value: null };
+  let cachedApproved = { at: 0, disabled: false };
   return {
     getRunEntry() {
       if (process.platform !== 'win32') return null;
@@ -144,6 +161,64 @@ function defaultRegistryAdapter() {
       }
       cachedRun = { at: Date.now(), value: null };
     },
+    isStartupApprovedDisabled() {
+      if (process.platform !== 'win32') return false;
+      const now = Date.now();
+      if (now - cachedApproved.at < 5000) return cachedApproved.disabled;
+      try {
+        const out = execFileSync(
+          'reg.exe',
+          ['query', STARTUP_APPROVED_RUN_KEY, '/v', RUN_VALUE_NAME],
+          { encoding: 'utf8', windowsHide: true, timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }
+        );
+        const disabled = isStartupApprovedDisabledHex(parseStartupApprovedHex(out));
+        cachedApproved = { at: now, disabled };
+        return disabled;
+      } catch {
+        cachedApproved = { at: now, disabled: false };
+        return false;
+      }
+    },
+    async isStartupApprovedDisabledAsync() {
+      if (process.platform !== 'win32') return false;
+      const now = Date.now();
+      if (now - cachedApproved.at < 5000) return cachedApproved.disabled;
+      try {
+        const { stdout } = await execFileAsync(
+          'reg.exe',
+          ['query', STARTUP_APPROVED_RUN_KEY, '/v', RUN_VALUE_NAME],
+          { encoding: 'utf8', windowsHide: true, timeout: 3000 }
+        );
+        const disabled = isStartupApprovedDisabledHex(parseStartupApprovedHex(stdout));
+        cachedApproved = { at: Date.now(), disabled };
+        return disabled;
+      } catch {
+        cachedApproved = { at: Date.now(), disabled: false };
+        return false;
+      }
+    },
+    enableStartupApproved() {
+      if (process.platform !== 'win32') return;
+      execFileSync(
+        'reg.exe',
+        ['add', STARTUP_APPROVED_RUN_KEY, '/v', RUN_VALUE_NAME, '/t', 'REG_BINARY', '/d', STARTUP_APPROVED_ENABLED_HEX, '/f'],
+        { encoding: 'utf8', windowsHide: true, timeout: 3000 }
+      );
+      cachedApproved = { at: Date.now(), disabled: false };
+    },
+    deleteStartupApprovedEntry() {
+      if (process.platform !== 'win32') return;
+      try {
+        execFileSync(
+          'reg.exe',
+          ['delete', STARTUP_APPROVED_RUN_KEY, '/v', RUN_VALUE_NAME, '/f'],
+          { encoding: 'utf8', windowsHide: true, timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }
+        );
+      } catch {
+        // Not found is fine
+      }
+      cachedApproved = { at: Date.now(), disabled: false };
+    },
   };
 }
 
@@ -204,15 +279,34 @@ export class DaemonManager {
     }
   }
 
+  isAutostartBlockedByWindows() {
+    return Boolean(this.#registry.getRunEntry()) && Boolean(this.#registry.isStartupApprovedDisabled?.());
+  }
+
   isAutostartEnabled() {
-    return Boolean(this.#registry.getRunEntry());
+    return Boolean(this.#registry.getRunEntry()) && !Boolean(this.#registry.isStartupApprovedDisabled?.());
+  }
+
+  async getAutostartStateAsync() {
+    const [runEntry, approvedDisabled] = await Promise.all([
+      typeof this.#registry.getRunEntryAsync === 'function'
+        ? this.#registry.getRunEntryAsync()
+        : Promise.resolve(this.#registry.getRunEntry()),
+      typeof this.#registry.isStartupApprovedDisabledAsync === 'function'
+        ? this.#registry.isStartupApprovedDisabledAsync()
+        : Promise.resolve(Boolean(this.#registry.isStartupApprovedDisabled?.())),
+    ]);
+    const runEntryPresent = Boolean(runEntry);
+    const blockedByWindows = runEntryPresent && Boolean(approvedDisabled);
+    return {
+      enabled: runEntryPresent && !blockedByWindows,
+      runEntryPresent,
+      blockedByWindows,
+    };
   }
 
   async isAutostartEnabledAsync() {
-    if (typeof this.#registry.getRunEntryAsync === 'function') {
-      return Boolean(await this.#registry.getRunEntryAsync());
-    }
-    return Boolean(this.#registry.getRunEntry());
+    return (await this.getAutostartStateAsync()).enabled;
   }
 
   /** Ensure silent VBS launcher exists in dataDir for hidden logon autostart */
@@ -222,37 +316,44 @@ export class DaemonManager {
     const vbsPath = path.join(this.#dataDir, 'start-hidden.vbs');
     const escapedNode = nodeExe.replace(/"/g, '""');
     const escapedMain = this.#mainPath.replace(/"/g, '""');
+    const escapedSrcDir = path.dirname(this.#mainPath).replace(/"/g, '""');
     const content =
       'Set sh = CreateObject("Wscript.Shell")\r\n' +
+      `sh.CurrentDirectory = "${escapedSrcDir}"\r\n` +
       `sh.Run """${escapedNode}"" ""${escapedMain}"" --daemon", 0, False\r\n`;
-    fs.writeFileSync(vbsPath, content, 'utf8');
+    const utf16leBom = Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(content, 'utf16le')]);
+    fs.writeFileSync(vbsPath, utf16leBom);
     return vbsPath;
   }
 
   setAutostart(enabled) {
     if (enabled) {
       const vbsPath = this.ensureHiddenLauncherVbs();
-      const cmd = `wscript.exe //B //Nologo "${vbsPath}"`;
+      const wscriptExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wscript.exe');
+      const cmd = `"${wscriptExe}" //B //Nologo "${vbsPath}"`;
       this.#registry.setRunEntry(cmd);
+      this.#registry.enableStartupApproved?.();
     } else {
       this.#registry.deleteRunEntry();
+      this.#registry.deleteStartupApprovedEntry?.();
     }
     return this.isAutostartEnabled();
   }
 
   async getStatus() {
-    const [live, autostartEnabled] = await Promise.all([
+    const [live, autostartState] = await Promise.all([
       this.#isDaemonProcess
         ? Promise.resolve({ pid: process.pid })
         : probeControlEndpoint(this.#controlHost, this.#controlPort, 800),
-      this.isAutostartEnabledAsync(),
+      this.getAutostartStateAsync(),
     ]);
     return {
       running: Boolean(live),
       daemonPid: live?.pid ?? null,
       mode: this.#isBridgeProcess ? 'bridge' : (this.#isDaemonProcess ? 'daemon' : 'sidecar'),
       controlUrl: this.controlUrl,
-      autostartEnabled,
+      autostartEnabled: autostartState.enabled,
+      autostartBlockedByWindows: autostartState.blockedByWindows,
     };
   }
 
@@ -303,11 +404,12 @@ export class DaemonManager {
   }
 
   /**
-   * Gracefully stop running daemon; automatically restores HTTPS_PROXY if it pointed to this gateway
-   * so user never gets stranded with a dead proxy env var.
+   * Gracefully stop running daemon; automatically restores HTTPS_PROXY and PAC if they pointed to
+   * this gateway so user never gets stranded with a dead proxy or PAC URL.
    */
-  async stopDaemon({ settingsManager, configStore } = {}) {
+  async stopDaemon({ settingsManager, pacManager, configStore } = {}) {
     let envRestored = false;
+    let pacRestored = false;
     if (settingsManager && configStore) {
       const cfg = configStore.data;
       const st = await settingsManager.getTakeoverStatusAsync(cfg.listenHost, cfg.listenPort, configStore);
@@ -316,14 +418,21 @@ export class DaemonManager {
         envRestored = true;
       }
     }
+    if (pacManager && configStore) {
+      const pacStatus = pacManager.getStatus(this.#controlHost, this.#controlPort, configStore);
+      if (pacStatus.enabled) {
+        pacManager.restoreTakeover(this.#controlHost, this.#controlPort, configStore);
+        pacRestored = true;
+      }
+    }
 
     if (this.#isDaemonProcess) {
-      return { stopping: true, self: true, envRestored };
+      return { stopping: true, self: true, envRestored, pacRestored };
     }
 
     const live = await probeControlEndpoint(this.#controlHost, this.#controlPort, 800);
     if (!live) {
-      return { stopping: false, alreadyStopped: true, envRestored };
+      return { stopping: false, alreadyStopped: true, envRestored, pacRestored };
     }
 
     try {
@@ -345,7 +454,7 @@ export class DaemonManager {
         try { process.kill(live.pid, 'SIGTERM'); } catch {}
       }
     }
-    return { stopping: true, pid: live.pid, envRestored };
+    return { stopping: true, pid: live.pid, envRestored, pacRestored };
   }
 
   /**

@@ -1,6 +1,7 @@
 ---
 name: proxy-router
 description: Antigravity Proxy Router 状态查询、域名分流排查与代理健康诊断。当用户询问代理状态、连接问题或域名是否走代理时调用。
+disable-model-invocation: true
 ---
 
 # proxy-router

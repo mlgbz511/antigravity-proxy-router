@@ -7,6 +7,21 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+export const DEFAULT_CHILD_INJECTION_EXCLUDE = [
+  'powershell.exe',
+  'pwsh.exe',
+  'cmd.exe',
+  'conhost.exe',
+  'git.exe',
+  'wscript.exe',
+  'cscript.exe',
+  'netstat.exe',
+  'tasklist.exe',
+  'reg.exe',
+  'where.exe',
+  'taskkill.exe',
+];
+
 function sha256File(filePath) {
   const hash = crypto.createHash('sha256');
   hash.update(fs.readFileSync(filePath));
@@ -174,6 +189,11 @@ export function enableDllPatch({ listenHost = '127.0.0.1', listenPort = 17890, i
       host: listenHost,
       port: Number(listenPort) || 17890,
     },
+    log_level: 'warn',
+    traffic_logging: false,
+    child_injection: true,
+    child_injection_mode: 'filtered',
+    child_injection_exclude: DEFAULT_CHILD_INJECTION_EXCLUDE,
   };
   fs.writeFileSync(targetCfg, JSON.stringify(cfgObj, null, 2) + '\n', 'utf8');
 

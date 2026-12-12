@@ -1,14 +1,23 @@
 // main.mjs — Antigravity Proxy Router Sidecar + Detached Daemon dual-mode entry point
 import http from 'node:http';
 import fs from 'node:fs';
+import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { ConfigStore } from './config-store.mjs';
 import { resolveRoute } from './matcher.mjs';
 import { HealthMonitor } from './health-monitor.mjs';
 import { ProxyServer } from './proxy-server.mjs';
 import { SettingsManager } from './settings-manager.mjs';
-import { DaemonManager, probeControlEndpoint } from './daemon-manager.mjs';
-import { getDllStatus, enableDllPatch, disableDllPatch } from './dll-patch-manager.mjs';
+import { PacManager, generatePacScript } from './pac-manager.mjs';
+import { DaemonManager, probeControlEndpoint, resolveNodeExecutable } from './daemon-manager.mjs';
+import { getDllStatus, enableDllPatch, disableDllPatch, findAntigravityInstallDir } from './dll-patch-manager.mjs';
+import { getShortcutTakeoverStatus, enableShortcutTakeover, restoreShortcutTakeover } from './shortcut-manager.mjs';
+
+const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const CONSOLE_HTML_URL = new URL('./console.html', import.meta.url);
 const DEFAULT_CONTROL_PORT = parseInt(process.env.ANTIGRAVITY_PROXY_ROUTER_CONTROL_PORT || '17891', 10) || 17891;
@@ -175,23 +184,47 @@ function forwardToDaemon(req, res, targetHost, targetPort, extraHeaders = {}, ra
   });
 }
 
+async function isAntigravityProcessRunningAsync() {
+  if (process.platform !== 'win32') return false;
+  try {
+    const { stdout } = await execFileAsync('tasklist.exe', ['/FO', 'CSV', '/NH'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 3000,
+    });
+    const lower = stdout.toLowerCase();
+    return lower.includes('"antigravity.exe"') || lower.includes('"antigravity ide.exe"');
+  } catch {
+    return false;
+  }
+}
+
 export function createApp({
   dataDir,
   settingsPath,
   envAdapter,
+  pacAdapter,
   registryAdapter,
   geoLookupFn,
   google204Fn,
   speedTestFn,
   isDaemonProcess = false,
+  autoHealDll = false,
+  dllInstallDirOverride = null,
   controlHost = '127.0.0.1',
   controlPort = DEFAULT_CONTROL_PORT,
   disableBridge = false,
+  clientRunningCheckFn = null,
+  autoExitGraceMs = 45_000,
+  autoExitBootGraceMs = 60_000,
+  autoExitPollMs = 15_000,
+  onAutoExit = null,
 } = {}) {
   const configStore = new ConfigStore(dataDir);
   const healthMonitor = new HealthMonitor(configStore, { geoLookupFn, google204Fn, speedTestFn });
   const proxyServer = new ProxyServer(configStore, healthMonitor);
   const settingsManager = new SettingsManager({ settingsPath, envAdapter });
+  const pacManager = new PacManager({ pacAdapter });
   const daemonManager = new DaemonManager({
     dataDir,
     controlHost,
@@ -203,6 +236,56 @@ export function createApp({
   let bridged = false;
   let bridgeEligible = false;
   let reportedHostEnv = null;
+  let yieldTimer = null;
+  let dllNeedsRestart = false;
+  let dllWatchers = [];
+  let dllWatchDebounce = null;
+  let dllHealInterval = null;
+  let autoExitInterval = null;
+  let sawClientRunning = false;
+  let clientAbsentSince = null;
+  const daemonStartedAt = Date.now();
+  const checkClientRunning = clientRunningCheckFn || isAntigravityProcessRunningAsync;
+
+  function appendRuntimeLog(msg) {
+    if (!isDaemonProcess) return;
+    try {
+      const logPath = path.join(path.dirname(daemonManager.pidPath), 'daemon.log');
+      try {
+        const st = fs.statSync(logPath);
+        if (st.size > 65536) fs.writeFileSync(logPath, '', 'utf8');
+      } catch {}
+      fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${msg}\n`, 'utf8');
+    } catch {}
+  }
+
+  async function runDllAutoHeal({ markRestartIfClientRunning = false } = {}) {
+    if (!autoHealDll) return false;
+    const cfg = configStore.data;
+    if (cfg.connectionMode !== 'custom' || cfg.options?.dllPatchDesired === false) return false;
+    try {
+      const st = getDllStatus({
+        listenHost: cfg.listenHost,
+        listenPort: cfg.listenPort,
+        installDirOverride: dllInstallDirOverride,
+      });
+      if (st.supported && st.bundledExists && st.installDir && (!st.dllExists || !st.dllInSync || !st.configPointingToUs)) {
+        enableDllPatch({
+          listenHost: cfg.listenHost,
+          listenPort: cfg.listenPort,
+          installDirOverride: dllInstallDirOverride,
+        });
+        if (markRestartIfClientRunning && (await checkClientRunning())) {
+          dllNeedsRestart = true;
+        }
+        appendRuntimeLog(`[dll-heal] Restored version.dll (needsRestart=${dllNeedsRestart})`);
+        return true;
+      }
+    } catch (err) {
+      console.warn(`[proxy-router] DLL auto-heal skipped: ${err.message}`);
+    }
+    return false;
+  }
 
   function buildLocalHostEnv(listenHost, listenPort) {
     const expectedUrl = `http://${listenHost}:${listenPort}`;
@@ -246,7 +329,13 @@ export function createApp({
       hostEnv,
       envConflicts,
       daemon,
-      dllPatch: getDllStatus({ listenHost: cfg.listenHost, listenPort: cfg.listenPort }),
+      pac: pacManager.getStatus(controlHost, controlPort, configStore),
+      dllPatch: {
+        ...getDllStatus({ listenHost: cfg.listenHost, listenPort: cfg.listenPort, installDirOverride: dllInstallDirOverride }),
+        desired: cfg.options?.dllPatchDesired !== false,
+        needsRestart: dllNeedsRestart,
+      },
+      shortcut: getShortcutTakeoverStatus(configStore),
     };
   }
 
@@ -260,6 +349,23 @@ export function createApp({
     return true;
   }
 
+  function ensureYieldTimer() {
+    if (!bridgeEligible || yieldTimer) return;
+    yieldTimer = setInterval(async () => {
+      if (bridged || !proxyServer.isListening) return;
+      const dm = await probeControlEndpoint(controlHost, controlPort, 400);
+      if (dm && dm.mode === 'daemon') {
+        healthMonitor.stop();
+        await proxyServer.close();
+        bridged = true;
+        daemonManager.setBridgeMode(true);
+        clearInterval(yieldTimer);
+        yieldTimer = null;
+      }
+    }, 1500);
+    yieldTimer.unref?.();
+  }
+
   async function switchFromBridgeToLocal() {
     bridged = false;
     daemonManager.setBridgeMode(false);
@@ -271,6 +377,7 @@ export function createApp({
       }
       healthMonitor.start();
     }
+    ensureYieldTimer();
   }
 
   async function switchFromLocalToBridge() {
@@ -310,7 +417,7 @@ export function createApp({
       if (bridged && req.method === 'POST' && pathname === '/api/daemon') {
         const body = await readJsonBody(req);
         if (body.action === 'stop') {
-          await daemonManager.stopDaemon({ settingsManager, configStore });
+          await daemonManager.stopDaemon({ settingsManager, pacManager, configStore });
           // Wait briefly for daemon to release 17890
           for (let i = 0; i < 20; i++) {
             const stillAlive = await probeControlEndpoint(controlHost, controlPort, 150);
@@ -379,6 +486,16 @@ export function createApp({
         return;
       }
 
+      if (req.method === 'GET' && pathname === '/proxy.pac') {
+        const pacBody = generatePacScript(configStore.data);
+        res.writeHead(200, {
+          'Content-Type': 'application/x-ns-proxy-autoconfig; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(pacBody);
+        return;
+      }
+
       if (req.method === 'GET' && pathname === '/api/status') {
         sendJson(res, 200, await getFullStatus());
         return;
@@ -396,7 +513,7 @@ export function createApp({
             return;
           }
         } else if (action === 'stop') {
-          const stopRes = await daemonManager.stopDaemon({ settingsManager, configStore });
+          const stopRes = await daemonManager.stopDaemon({ settingsManager, pacManager, configStore });
           if (stopRes.self) {
             sendJson(res, 200, { ...(await getFullStatus()), stopping: true });
             setTimeout(() => {
@@ -416,7 +533,7 @@ export function createApp({
       }
 
       if (req.method === 'POST' && pathname === '/api/shutdown') {
-        await daemonManager.stopDaemon({ settingsManager, configStore });
+        await daemonManager.stopDaemon({ settingsManager, pacManager, configStore });
         sendJson(res, 200, { ok: true, stopping: true });
         setTimeout(() => {
           appHandle.stop().finally(() => process.exit(0));
@@ -435,6 +552,21 @@ export function createApp({
         return;
       }
 
+      if (req.method === 'POST' && pathname === '/api/restart-antigravity') {
+        const prelaunchPath = path.resolve(__dirname, 'prelaunch.mjs');
+        const nodeExe = resolveNodeExecutable();
+        const child = spawn(nodeExe, [prelaunchPath, '--restart'], {
+          cwd: __dirname,
+          detached: true,
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+        child.unref();
+        dllNeedsRestart = false;
+        sendJson(res, 200, { restarting: true, status: await getFullStatus() });
+        return;
+      }
+
       if (req.method === 'POST' && pathname === '/api/dll-patch') {
         const body = await readJsonBody(req);
         if (body.action !== 'enable' && body.action !== 'disable') {
@@ -442,9 +574,18 @@ export function createApp({
         }
         const cfg = configStore.data;
         if (body.action === 'disable') {
-          disableDllPatch({ listenHost: cfg.listenHost, listenPort: cfg.listenPort });
+          configStore.updateOptions({ dllPatchDesired: false });
+          disableDllPatch({ listenHost: cfg.listenHost, listenPort: cfg.listenPort, installDirOverride: dllInstallDirOverride });
+          dllNeedsRestart = false;
         } else {
-          enableDllPatch({ listenHost: cfg.listenHost, listenPort: cfg.listenPort });
+          configStore.updateOptions({ dllPatchDesired: true });
+          const prev = getDllStatus({ listenHost: cfg.listenHost, listenPort: cfg.listenPort, installDirOverride: dllInstallDirOverride });
+          enableDllPatch({ listenHost: cfg.listenHost, listenPort: cfg.listenPort, installDirOverride: dllInstallDirOverride });
+          if ((!prev.dllExists || !prev.dllInSync) && (await checkClientRunning())) {
+            dllNeedsRestart = true;
+          } else {
+            dllNeedsRestart = false;
+          }
         }
         sendJson(res, 200, await getFullStatus());
         return;
@@ -483,6 +624,7 @@ export function createApp({
           }
         }
         configStore.save();
+        pacManager.notifyChangedIfActive(controlHost, controlPort);
         sendJson(res, 200, await getFullStatus());
         return;
       }
@@ -600,12 +742,14 @@ export function createApp({
           return sendJson(res, 400, { error: `Unknown rule action: ${action}` });
         }
 
+        pacManager.notifyChangedIfActive(controlHost, controlPort);
         sendJson(res, 200, await getFullStatus());
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/rules/reset') {
         configStore.resetRules();
+        pacManager.notifyChangedIfActive(controlHost, controlPort);
         sendJson(res, 200, await getFullStatus());
         return;
       }
@@ -628,6 +772,7 @@ export function createApp({
           }
         }
         configStore.save();
+        pacManager.notifyChangedIfActive(controlHost, controlPort);
         sendJson(res, 200, { added, ...(await getFullStatus()) });
         return;
       }
@@ -644,6 +789,12 @@ export function createApp({
         } else if (target === 'env') {
           if (action === 'enable') settingsManager.enableEnvTakeover(cfg.listenHost, cfg.listenPort, configStore);
           else settingsManager.restoreEnvTakeover(cfg.listenHost, cfg.listenPort, configStore);
+        } else if (target === 'pac') {
+          if (action === 'enable') pacManager.enableTakeover(controlHost, controlPort, configStore);
+          else pacManager.restoreTakeover(controlHost, controlPort, configStore);
+        } else if (target === 'shortcut') {
+          if (action === 'enable') enableShortcutTakeover(configStore, { dataDir });
+          else restoreShortcutTakeover(configStore);
         } else {
           return sendJson(res, 400, { error: `Unknown takeover target: ${target}` });
         }
@@ -699,6 +850,7 @@ export function createApp({
     healthMonitor,
     proxyServer,
     settingsManager,
+    pacManager,
     daemonManager,
     webServer,
     get isBridged() { return bridged; },
@@ -794,21 +946,12 @@ export function createApp({
             }
           } else if (bridgeEligible) {
             // If a daemon restarts later while Sidecar is temporarily holding 17890, yield back automatically.
-            const yieldTimer = setInterval(async () => {
-              if (bridged || !proxyServer.isListening) return;
-              const dm = await probeControlEndpoint(controlHost, controlPort, 400);
-              if (dm && dm.mode === 'daemon') {
-                healthMonitor.stop();
-                await proxyServer.close();
-                bridged = true;
-                daemonManager.setBridgeMode(true);
-                clearInterval(yieldTimer);
-              }
-            }, 1500);
-            yieldTimer.unref?.();
+            ensureYieldTimer();
           }
         }
       }
+
+      await runDllAutoHeal({ markRestartIfClientRunning: isDaemonProcess });
 
       if (isDaemonProcess) {
         try {
@@ -819,6 +962,61 @@ export function createApp({
           daemonManager.removePidFile();
           throw err;
         }
+
+        if (autoHealDll) {
+          const watchDir = dllInstallDirOverride || findAntigravityInstallDir();
+          if (watchDir) {
+            const scheduleWatchHeal = () => {
+              if (dllWatchDebounce) clearTimeout(dllWatchDebounce);
+              dllWatchDebounce = setTimeout(() => {
+                dllWatchDebounce = null;
+                runDllAutoHeal({ markRestartIfClientRunning: true }).catch(() => {});
+              }, 400);
+              dllWatchDebounce.unref?.();
+            };
+            for (const dirToWatch of [watchDir, path.dirname(watchDir)]) {
+              try {
+                const w = fs.watch(dirToWatch, () => scheduleWatchHeal());
+                w.on('error', () => {});
+                dllWatchers.push(w);
+              } catch {}
+            }
+          }
+          dllHealInterval = setInterval(() => {
+            runDllAutoHeal({ markRestartIfClientRunning: true }).catch(() => {});
+          }, 15_000);
+          dllHealInterval.unref?.();
+        }
+
+        autoExitInterval = setInterval(async () => {
+          try {
+            const running = await checkClientRunning();
+            if (running) {
+              sawClientRunning = true;
+              clientAbsentSince = null;
+              return;
+            }
+            if (dllNeedsRestart) dllNeedsRestart = false;
+            if (!configStore.data.options?.autoExitWithClient) {
+              clientAbsentSince = null;
+              return;
+            }
+            const now = Date.now();
+            if (clientAbsentSince === null) clientAbsentSince = now;
+            if ((sawClientRunning || now - daemonStartedAt >= autoExitBootGraceMs) && (now - clientAbsentSince >= autoExitGraceMs)) {
+              clearInterval(autoExitInterval);
+              autoExitInterval = null;
+              appendRuntimeLog('Auto-exiting daemon because Antigravity is closed.');
+              if (typeof onAutoExit === 'function') {
+                await onAutoExit();
+              } else {
+                await appHandle.stop();
+                process.exit(0);
+              }
+            }
+          } catch {}
+        }, autoExitPollMs);
+        autoExitInterval.unref?.();
       }
 
       if (bridged) {
@@ -848,12 +1046,35 @@ export function createApp({
       };
     },
     async stop() {
+      if (yieldTimer) {
+        clearInterval(yieldTimer);
+        yieldTimer = null;
+      }
+      if (dllWatchDebounce) {
+        clearTimeout(dllWatchDebounce);
+        dllWatchDebounce = null;
+      }
+      if (dllHealInterval) {
+        clearInterval(dllHealInterval);
+        dllHealInterval = null;
+      }
+      if (autoExitInterval) {
+        clearInterval(autoExitInterval);
+        autoExitInterval = null;
+      }
+      for (const w of dllWatchers) {
+        try { w.close(); } catch {}
+      }
+      dllWatchers = [];
       healthMonitor.stop();
       await proxyServer.close();
       if (isDaemonProcess) {
         daemonManager.removePidFile();
       }
-      await new Promise((resolve) => webServer.close(() => resolve()));
+      await new Promise((resolve) => {
+        webServer.close(() => resolve());
+        webServer.closeAllConnections?.();
+      });
     },
   };
 
@@ -864,9 +1085,21 @@ export function createApp({
 const isMain = process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/').split('/').pop());
 if (isMain) {
   const isDaemonFlag = process.argv.includes('--daemon') || process.env.ANTIGRAVITY_PROXY_ROUTER_DAEMON === '1';
-  const app = createApp({ isDaemonProcess: isDaemonFlag });
+  const app = createApp({ isDaemonProcess: isDaemonFlag, autoHealDll: true });
+  const daemonLogPath = path.join(path.dirname(app.daemonManager.pidPath), 'daemon.log');
+  const appendDaemonLog = (msg) => {
+    if (!isDaemonFlag) return;
+    try {
+      try {
+        const st = fs.statSync(daemonLogPath);
+        if (st.size > 65536) fs.writeFileSync(daemonLogPath, '', 'utf8');
+      } catch {}
+      fs.appendFileSync(daemonLogPath, `[${new Date().toISOString()}] ${msg}\n`, 'utf8');
+    } catch {}
+  };
   app.start().then(({ alreadyRunning, bridged: isBr, webAddr }) => {
     if (alreadyRunning) {
+      appendDaemonLog(`Daemon already running at ${app.daemonManager.controlUrl}; exiting.`);
       console.log(`[proxy-router] Daemon already running at ${app.daemonManager.controlUrl}; exiting cleanly.`);
       process.exit(0);
       return;
@@ -878,7 +1111,9 @@ if (isMain) {
       console.log(`[proxy-router] Gateway (${isDaemonFlag ? 'daemon' : 'sidecar'}) listening on ${cfg.listenHost}:${cfg.listenPort}`);
     }
     console.log(`[proxy-router] Console UI listening on http://127.0.0.1:${webAddr?.port}`);
+    appendDaemonLog(`Started pid=${process.pid} gateway=${cfg.listenHost}:${cfg.listenPort} control=127.0.0.1:${webAddr?.port}`);
   }).catch((err) => {
+    appendDaemonLog(`Fatal startup error: ${err?.stack || err?.message || String(err)}`);
     console.error('[proxy-router] Fatal startup error:', err);
     process.exit(1);
   });

@@ -29,13 +29,26 @@ function Get-DaemonIdentity {
     return $null
 }
 
+function Get-AutostartState {
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $approvedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+    $runProp = Get-ItemProperty -Path $runKey -Name 'AntigravityProxyRouter' -ErrorAction SilentlyContinue
+    if (-not $runProp -or -not $runProp.AntigravityProxyRouter) { return 'disabled' }
+    $approvedProp = Get-ItemProperty -Path $approvedKey -Name 'AntigravityProxyRouter' -ErrorAction SilentlyContinue
+    if ($approvedProp -and $approvedProp.AntigravityProxyRouter -is [byte[]] -and $approvedProp.AntigravityProxyRouter.Length -ge 1) {
+        if (($approvedProp.AntigravityProxyRouter[0] -band 1) -eq 1) { return 'blocked-by-windows' }
+    }
+    return 'enabled'
+}
+
 switch ($Action) {
     'status' {
         $id = Get-DaemonIdentity
+        $autoState = Get-AutostartState
         if ($id) {
-            Write-Host "[RUNNING] pid=$($id.pid) mode=$($id.mode) url=$controlUrl"
+            Write-Host "[RUNNING] pid=$($id.pid) mode=$($id.mode) autostart=$autoState url=$controlUrl"
         } else {
-            Write-Host '[STOPPED] Daemon is not running on 127.0.0.1:17891'
+            Write-Host "[STOPPED] Daemon is not running on 127.0.0.1:17891 (autostart=$autoState)"
         }
     }
     'start' {
@@ -75,7 +88,14 @@ switch ($Action) {
         }
         try {
             Invoke-RestMethod -Uri "$controlUrl/api/shutdown" -Method Post -TimeoutSec 2 | Out-Null
-            Write-Host "[OK] Daemon stop requested (pid=$($id.pid))"
+            for ($w = 0; $w -lt 15; $w++) {
+                Start-Sleep -Milliseconds 100
+                if (-not (Get-Process -Id $id.pid -ErrorAction SilentlyContinue)) { break }
+            }
+            if (Get-Process -Id $id.pid -ErrorAction SilentlyContinue) {
+                Stop-Process -Id $id.pid -Force -ErrorAction SilentlyContinue
+            }
+            Write-Host "[OK] Daemon stopped (pid=$($id.pid))"
         } catch {
             Stop-Process -Id $id.pid -Force -ErrorAction SilentlyContinue
             Write-Host "[OK] Daemon killed (pid=$($id.pid))"
@@ -91,15 +111,21 @@ switch ($Action) {
         $dataDir = Join-Path $env:USERPROFILE '.gemini\config\plugin-data\antigravity-proxy-router'
         if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null }
         $vbsPath = Join-Path $dataDir 'start-hidden.vbs'
-        $vbsContent = "Set sh = CreateObject(`"Wscript.Shell`")`r`nsh.Run `"`"`"$node`"`" `"`"$mainJs`"`" --daemon`", 0, False`r`n"
-        Set-Content -Path $vbsPath -Value $vbsContent -Encoding ASCII
+        $vbsContent = "Set sh = CreateObject(`"Wscript.Shell`")`r`nsh.CurrentDirectory = `"$srcDir`"`r`nsh.Run `"`"`"$node`"`" `"`"$mainJs`"`" --daemon`", 0, False`r`n"
+        Set-Content -Path $vbsPath -Value $vbsContent -Encoding Unicode
+        $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
         $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-        Set-ItemProperty -Path $runKey -Name 'AntigravityProxyRouter' -Value "wscript.exe //B //Nologo `"$vbsPath`""
+        Set-ItemProperty -Path $runKey -Name 'AntigravityProxyRouter' -Value "`"$wscriptExe`" //B //Nologo `"$vbsPath`""
+        $approvedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+        if (-not (Test-Path $approvedKey)) { New-Item -ItemType Directory -Path $approvedKey -Force | Out-Null }
+        Set-ItemProperty -Path $approvedKey -Name 'AntigravityProxyRouter' -Value ([byte[]](2,0,0,0,0,0,0,0,0,0,0,0)) -Type Binary
         Write-Host "[OK] Logon autostart enabled -> $vbsPath"
     }
     'disable-autostart' {
         $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
         Remove-ItemProperty -Path $runKey -Name 'AntigravityProxyRouter' -ErrorAction SilentlyContinue
+        $approvedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+        Remove-ItemProperty -Path $approvedKey -Name 'AntigravityProxyRouter' -ErrorAction SilentlyContinue
         Write-Host '[OK] Logon autostart disabled'
     }
 }

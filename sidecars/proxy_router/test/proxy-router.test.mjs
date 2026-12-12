@@ -15,7 +15,13 @@ import { connectDirect, connectViaSocks5, connectViaHttpProxy, probeUpstream } f
 import { HealthMonitor } from '../src/health-monitor.mjs';
 import { ProxyServer } from '../src/proxy-server.mjs';
 import { SettingsManager, parseJsonc } from '../src/settings-manager.mjs';
-import { DaemonManager } from '../src/daemon-manager.mjs';
+import { DaemonManager, parseStartupApprovedHex, isStartupApprovedDisabledHex } from '../src/daemon-manager.mjs';
+import {
+  parseShortcutArgs,
+  discoverAntigravityShortcuts,
+  enableShortcutTakeover,
+  restoreShortcutTakeover,
+} from '../src/shortcut-manager.mjs';
 import { createApp } from '../src/main.mjs';
 import { getDllStatus, enableDllPatch, disableDllPatch } from '../src/dll-patch-manager.mjs';
 
@@ -933,6 +939,16 @@ test('dll-patch-manager: enable, idempotent re-enable, disable renames to versio
     assert.equal(s1.dllInSync, true);
     assert.equal(s1.configPointingToUs, true);
 
+    const writtenCfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+    assert.equal(writtenCfg.log_level, 'warn');
+    assert.equal(writtenCfg.traffic_logging, false);
+    assert.equal(writtenCfg.child_injection, true);
+    assert.equal(writtenCfg.child_injection_mode, 'filtered');
+    assert.ok(Array.isArray(writtenCfg.child_injection_exclude));
+    for (const exe of ['powershell.exe', 'pwsh.exe', 'cmd.exe', 'git.exe']) {
+      assert.ok(writtenCfg.child_injection_exclude.includes(exe), `Missing ${exe} in child_injection_exclude`);
+    }
+
     // Idempotent re-enable must succeed without touching matching DLL
     const s2 = enableDllPatch({ installDirOverride: dir, listenHost: '127.0.0.1', listenPort: 17890 });
     assert.equal(s2.enabled, true);
@@ -954,5 +970,272 @@ test('dll-patch-manager: enable, idempotent re-enable, disable renames to versio
     assert.equal(s4.bakExists, false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('daemon startup auto-heals missing version.dll and config.json when connectionMode is custom', async () => {
+  const dataDir = makeTmpDir();
+  const installDir = makeTmpDir();
+  fs.writeFileSync(path.join(installDir, 'Antigravity.exe'), 'stub', 'utf8');
+
+  const regStore = { value: null };
+  const registryAdapter = {
+    getRunEntry: () => regStore.value,
+    setRunEntry: (v) => { regStore.value = v; },
+    deleteRunEntry: () => { regStore.value = null; },
+  };
+
+  const app = createApp({
+    dataDir,
+    settingsPath: path.join(dataDir, 'settings.json'),
+    envAdapter: { get: () => null, set: () => {}, broadcast: () => {} },
+    pacAdapter: { getAutoConfigUrl: () => null, setAutoConfigUrl: () => {}, clearAutoConfigUrl: () => {} },
+    registryAdapter,
+    geoLookupFn: async () => ({ country: 'US', exitIp: '1.2.3.4' }),
+    google204Fn: async () => ({ ok: true, latencyMs: 15 }),
+    speedTestFn: async () => ({ downloadMbps: 10, uploadMbps: 5 }),
+    isDaemonProcess: true,
+    autoHealDll: true,
+    dllInstallDirOverride: installDir,
+    controlPort: 0,
+    disableBridge: true,
+  });
+  app.configStore.update({ listenPort: 17890, connectionMode: 'custom' });
+
+  try {
+    await app.start({ proxyPort: 0, webPort: 0 });
+    const st = getDllStatus({
+      listenHost: '127.0.0.1',
+      listenPort: 17890,
+      installDirOverride: installDir,
+    });
+    assert.equal(st.enabled, true);
+    assert.equal(st.dllExists, true);
+    assert.equal(st.dllInSync, true);
+    assert.equal(st.configPointingToUs, true);
+  } finally {
+    await app.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(installDir, { recursive: true, force: true });
+  }
+});
+
+test('StartupApproved hex parsing and DaemonManager blocked-by-Windows detection & repair', async () => {
+  const sampleOut = [
+    'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run',
+    '    AntigravityProxyRouter    REG_BINARY    03000000D5EF2D415983DD01',
+    '',
+  ].join('\r\n');
+  const hex = parseStartupApprovedHex(sampleOut);
+  assert.equal(hex, '03000000D5EF2D415983DD01');
+  assert.equal(isStartupApprovedDisabledHex(hex), true);
+  assert.equal(isStartupApprovedDisabledHex('070000000000000000000000'), true);
+  assert.equal(isStartupApprovedDisabledHex('020000000000000000000000'), false);
+  assert.equal(isStartupApprovedDisabledHex('060000000000000000000000'), false);
+  assert.equal(isStartupApprovedDisabledHex(''), false);
+  assert.equal(isStartupApprovedDisabledHex(null), false);
+
+  const dir = makeTmpDir();
+  let runEntry = 'wscript.exe //B //Nologo "C:\\fake\\start-hidden.vbs"';
+  let approvedDisabled = true;
+  let enableApprovedCalls = 0;
+  let deleteApprovedCalls = 0;
+
+  const dm = new DaemonManager({
+    dataDir: dir,
+    isDaemonProcess: true,
+    registryAdapter: {
+      getRunEntry: () => runEntry,
+      setRunEntry: (v) => { runEntry = v; },
+      deleteRunEntry: () => { runEntry = null; },
+      isStartupApprovedDisabled: () => approvedDisabled,
+      enableStartupApproved: () => { enableApprovedCalls += 1; approvedDisabled = false; },
+      deleteStartupApprovedEntry: () => { deleteApprovedCalls += 1; approvedDisabled = false; },
+    },
+  });
+
+  try {
+    assert.equal(dm.isAutostartBlockedByWindows(), true);
+    assert.equal(dm.isAutostartEnabled(), false);
+    const blockedStatus = await dm.getStatus();
+    assert.equal(blockedStatus.autostartEnabled, false);
+    assert.equal(blockedStatus.autostartBlockedByWindows, true);
+
+    assert.equal(dm.setAutostart(true), true);
+    assert.equal(enableApprovedCalls, 1);
+    assert.equal(dm.isAutostartBlockedByWindows(), false);
+    assert.match(runEntry, /wscript\.exe" \/\/B \/\/Nologo "/);
+
+    const vbsPath = path.join(dir, 'start-hidden.vbs');
+    const rawBuf = fs.readFileSync(vbsPath);
+    assert.equal(rawBuf[0], 0xFF);
+    assert.equal(rawBuf[1], 0xFE);
+    const vbsText = rawBuf.subarray(2).toString('utf16le');
+    assert.match(vbsText, /sh\.CurrentDirectory\s*=/);
+    assert.match(vbsText, /--daemon/);
+
+    const repairedStatus = await dm.getStatus();
+    assert.equal(repairedStatus.autostartEnabled, true);
+    assert.equal(repairedStatus.autostartBlockedByWindows, false);
+
+    assert.equal(dm.setAutostart(false), false);
+    assert.equal(deleteApprovedCalls, 1);
+    assert.equal(runEntry, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('shortcut-manager: parseShortcutArgs, real .lnk takeover & lossless restore', async () => {
+  const parsed = parseShortcutArgs(['--agy-target', 'C:\\App\\Antigravity.exe', '--no-launch', '--', '--remote-debugging-port=9222', '.']);
+  assert.equal(parsed.targetExe, 'C:\\App\\Antigravity.exe');
+  assert.equal(parsed.noLaunch, true);
+  assert.equal(parsed.restart, false);
+  assert.deepEqual(parsed.passArgs, ['--remote-debugging-port=9222', '.']);
+
+  if (process.platform !== 'win32') return;
+
+  const { execFileSync } = await import('node:child_process');
+  const tmpDir = makeTmpDir();
+  const dataDir = path.join(tmpDir, 'data');
+  const lnkDir = path.join(tmpDir, '桌面');
+  fs.mkdirSync(lnkDir, { recursive: true });
+
+  const fakeExe = path.join(tmpDir, 'Antigravity.exe');
+  const otherExe = path.join(tmpDir, 'OtherApp.exe');
+  fs.writeFileSync(fakeExe, 'stub', 'utf8');
+  fs.writeFileSync(otherExe, 'stub', 'utf8');
+
+  const mainLnk = path.join(lnkDir, 'Antigravity.lnk');
+  const otherLnk = path.join(lnkDir, 'Other.lnk');
+
+  const createScript = `
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$sh = New-Object -ComObject WScript.Shell
+$s1 = $sh.CreateShortcut('${mainLnk.replace(/'/g, "''")}')
+$s1.TargetPath = '${fakeExe.replace(/'/g, "''")}'
+$s1.Arguments = '--remote-debugging-address=127.0.0.1 --remote-debugging-port=9222'
+$s1.WorkingDirectory = '${tmpDir.replace(/'/g, "''")}'
+$s1.IconLocation = '${fakeExe.replace(/'/g, "''")},0'
+$s1.Save()
+$s2 = $sh.CreateShortcut('${otherLnk.replace(/'/g, "''")}')
+$s2.TargetPath = '${otherExe.replace(/'/g, "''")}'
+$s2.Save()
+`;
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(createScript, 'utf16le').toString('base64')], { windowsHide: true });
+
+  try {
+    const store = new ConfigStore(dataDir);
+    const st1 = enableShortcutTakeover(store, {
+      dataDir,
+      targetExe: fakeExe,
+      searchDirs: [lnkDir],
+    });
+    assert.equal(st1.takenOver, true);
+    assert.equal(st1.totalCount, 1);
+    assert.equal(st1.takenOverCount, 1);
+
+    const vbsPath = path.join(dataDir, 'launch-antigravity.vbs');
+    const vbsBuf = fs.readFileSync(vbsPath);
+    assert.equal(vbsBuf[0], 0xFF);
+    assert.equal(vbsBuf[1], 0xFE);
+
+    const afterEnable = discoverAntigravityShortcuts({ targetExe: fakeExe, searchDirs: [lnkDir] });
+    assert.equal(afterEnable.length, 1);
+    assert.match(afterEnable[0].targetPath, /wscript\.exe$/i);
+    assert.match(afterEnable[0].arguments, /--agy-target/);
+    assert.match(afterEnable[0].arguments, /-- --remote-debugging-address=127\.0\.0\.1 --remote-debugging-port=9222/);
+    assert.equal(afterEnable[0].iconLocation, `${fakeExe},0`);
+
+    const st2 = restoreShortcutTakeover(store, { targetExe: fakeExe, searchDirs: [lnkDir] });
+    assert.equal(st2.takenOver, false);
+    assert.equal(st2.takenOverCount, 0);
+    assert.equal(store.data.shortcutBackup, null);
+
+    const afterRestore = discoverAntigravityShortcuts({ targetExe: fakeExe, searchDirs: [lnkDir] });
+    assert.equal(afterRestore.length, 1);
+    assert.equal(afterRestore[0].targetPath.toLowerCase(), fakeExe.toLowerCase());
+    assert.equal(afterRestore[0].arguments, '--remote-debugging-address=127.0.0.1 --remote-debugging-port=9222');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('dllPatchDesired respects manual disable and autoHeal marks needsRestart when client running', async () => {
+  const dataDir = makeTmpDir();
+  const installDir = makeTmpDir();
+  fs.writeFileSync(path.join(installDir, 'Antigravity.exe'), 'stub', 'utf8');
+
+  const app = createApp({
+    dataDir,
+    settingsPath: path.join(dataDir, 'settings.json'),
+    envAdapter: { get: () => null, set: () => {}, broadcast: () => {} },
+    pacAdapter: { getAutoConfigUrl: () => null, setAutoConfigUrl: () => {}, clearAutoConfigUrl: () => {} },
+    registryAdapter: { getRunEntry: () => null, setRunEntry: () => {}, deleteRunEntry: () => {} },
+    geoLookupFn: async () => ({ country: 'US', exitIp: '1.2.3.4' }),
+    google204Fn: async () => ({ ok: true, latencyMs: 15 }),
+    speedTestFn: async () => ({ downloadMbps: 10, uploadMbps: 5 }),
+    isDaemonProcess: true,
+    autoHealDll: true,
+    dllInstallDirOverride: installDir,
+    clientRunningCheckFn: async () => true,
+    controlPort: 0,
+    disableBridge: true,
+  });
+
+  try {
+    const { webAddr } = await app.start({ proxyPort: 0, webPort: 0 });
+    const base = `http://127.0.0.1:${webAddr.port}`;
+    const st1 = await (await fetch(`${base}/api/status`)).json();
+    assert.equal(st1.dllPatch.enabled, true);
+    assert.equal(st1.dllPatch.desired, true);
+    assert.equal(st1.dllPatch.needsRestart, true);
+
+    const st2 = await (await fetch(`${base}/api/dll-patch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'disable' }),
+    })).json();
+    assert.equal(st2.dllPatch.enabled, false);
+    assert.equal(st2.dllPatch.desired, false);
+    assert.equal(st2.dllPatch.needsRestart, false);
+  } finally {
+    await app.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(installDir, { recursive: true, force: true });
+  }
+});
+
+test('autoExitWithClient triggers daemon exit after grace period when client absent', async () => {
+  const dataDir = makeTmpDir();
+  let autoExited = false;
+  const app = createApp({
+    dataDir,
+    settingsPath: path.join(dataDir, 'settings.json'),
+    envAdapter: { get: () => null, set: () => {}, broadcast: () => {} },
+    pacAdapter: { getAutoConfigUrl: () => null, setAutoConfigUrl: () => {}, clearAutoConfigUrl: () => {} },
+    registryAdapter: { getRunEntry: () => null, setRunEntry: () => {}, deleteRunEntry: () => {} },
+    geoLookupFn: async () => ({ country: 'US', exitIp: '1.2.3.4' }),
+    google204Fn: async () => ({ ok: true, latencyMs: 15 }),
+    speedTestFn: async () => ({ downloadMbps: 10, uploadMbps: 5 }),
+    isDaemonProcess: true,
+    autoHealDll: false,
+    clientRunningCheckFn: async () => false,
+    autoExitBootGraceMs: 40,
+    autoExitGraceMs: 60,
+    autoExitPollMs: 25,
+    onAutoExit: async () => { autoExited = true; },
+    controlPort: 0,
+    disableBridge: true,
+  });
+  app.configStore.updateOptions({ autoExitWithClient: true });
+
+  try {
+    await app.start({ proxyPort: 0, webPort: 0 });
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(autoExited, true);
+  } finally {
+    await app.stop();
+    fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

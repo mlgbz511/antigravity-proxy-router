@@ -6,7 +6,9 @@
 
 ## 核心特性
 
-- **底层透明接管（`version.dll`）**：无需 Proxifier、无需 TUN 模式、无需修改系统环境变量，直接接管 Antigravity 前端与 `language_server` 后端流量
+- **底层透明接管（`version.dll` + 3 层抗更新自愈）**：无需 Proxifier、无需 TUN 模式、无需修改系统环境变量，直接接管 Antigravity 前端与 `language_server` 后端流量；支持启动前补全、Daemon 目录 `fs.watch` 实时恢复及 Sidecar 兜底
+- **快捷方式随动启动 + 自动退出守护**：默认不添加 Windows 开机自启（不在任务管理器「启动应用」残留 `wscript.exe`）；点击 Antigravity 快捷方式时第 0 秒拉起网关并校验 DLL，客户端退出 45 秒后守护进程自动退出
+- **内置浏览器白名单 PAC**：支持 `AutoConfigURL` PAC 规则分流
 - **多代理管理**：支持上游代理健康检查、真连接延迟探测与故障自动切换
 - **域名分流**：内置 Antigravity / Google 常用域名规则，支持未知域名实时捕获与一键加规则
 - **Geo-Guard 地区风控**：出口 IP 落入受限地区时自动熔断拦截（503），防止账号风控
@@ -14,13 +16,13 @@
 
 ## 一键安装（Windows）
 
-在 PowerShell 中运行以下命令，将自动完成插件安装、启动后台守护进程、开启 `custom` 分流模式，并自动接管 `settings.json` 与 `version.dll`：
+在 PowerShell 中运行以下命令，将自动完成插件安装、重启守护进程、开启 `custom` 分流模式，并自动接管 `settings.json`、Antigravity 快捷方式随动启动（客户端退出 45 秒后自动关闭守护，无开机自启残留）与 `version.dll`：
 
 ```powershell
 irm https://raw.githubusercontent.com/mlgbz511/antigravity-proxy-router/main/scripts/remote-install.ps1 | iex
 ```
 
-或从本地仓库安装：
+或从本地仓库安装（如需改回 Windows 登录开机自启，可追加 `-LogonAutostart`）：
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1
@@ -36,7 +38,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemin
 
 1. 安装完成后，**重启一次 Antigravity** 使 `version.dll` 生效。
 2. 在 Antigravity 侧边栏 `+` 菜单打开 **Proxy Router** 面板（或浏览器访问 `http://127.0.0.1:17891/`），配置上游代理（如 V2rayN SOCKS5 `127.0.0.1:10808`）即可。
-3. 若 Antigravity 客户端自动更新后覆盖了 `version.dll`，在控制面板「风控与接管」页签点击一次 **接管** 即可恢复。
+3. 若 Antigravity 客户端自动更新覆盖了 `version.dll`，后台会自动补回；如新版客户端已抢先启动，在控制面板点击一次 **「重启生效」** 即可完成加载。
 
 ## 鸣谢
 

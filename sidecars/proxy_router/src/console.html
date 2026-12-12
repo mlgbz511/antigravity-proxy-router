@@ -908,10 +908,27 @@
             <button id="daemon-toggle-btn" class="btn btn-primary btn-sm" type="button">启动常驻</button>
           </div>
 
+          <div class="takeover-row">
+            <div class="tg-row-main">
+              <span class="tg-row-label">快捷方式随动启动</span>
+              <div id="shortcut-takeover-sub" class="tg-row-sub">检测中...</div>
+            </div>
+            <button id="shortcut-takeover-btn" class="btn btn-sm" type="button">接管</button>
+          </div>
+
+          <div class="tg-row" id="opt-autoexit" role="checkbox" aria-checked="false" tabindex="0">
+            <span class="check-box" id="chk-autoexit"></span>
+            <div class="tg-row-main">
+              <span class="tg-row-label">Antigravity 退出后自动关闭后台守护</span>
+              <div class="tg-row-sub">无常驻残留；等待 45 秒确认客户端未重启后自动退出</div>
+            </div>
+          </div>
+
           <div class="tg-row" id="opt-autostart" role="checkbox" aria-checked="false" tabindex="0">
             <span class="check-box" id="chk-autostart"></span>
             <div class="tg-row-main">
               <span class="tg-row-label">Windows 登录自启</span>
+              <div id="autostart-sub" class="tg-row-sub"></div>
             </div>
           </div>
         </section>
@@ -926,7 +943,10 @@
               <span class="tg-row-label">底层透明接管 (version.dll)</span>
               <div id="dll-patch-sub" class="tg-row-sub">检测中...</div>
             </div>
-            <button id="dll-patch-btn" class="btn btn-sm" type="button">接管</button>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <button id="dll-restart-btn" class="btn btn-sm btn-primary hidden" type="button">重启生效</button>
+              <button id="dll-patch-btn" class="btn btn-sm" type="button">接管</button>
+            </div>
           </div>
 
           <div class="takeover-row">
@@ -935,6 +955,14 @@
               <div id="settings-takeover-sub" class="tg-row-sub">检测中...</div>
             </div>
             <button id="settings-takeover-btn" class="btn btn-sm" type="button">接管</button>
+          </div>
+
+          <div class="takeover-row">
+            <div class="tg-row-main">
+              <span class="tg-row-label">内置浏览器白名单 PAC (AutoConfigURL)</span>
+              <div id="pac-takeover-sub" class="tg-row-sub">检测中...</div>
+            </div>
+            <button id="pac-takeover-btn" class="btn btn-sm" type="button">接管</button>
           </div>
 
           <div class="tg-row" id="opt-autoswitch" role="checkbox" aria-checked="true" tabindex="0">
@@ -1355,7 +1383,48 @@
       dmBtn.textContent = '启动常驻';
       dmBtn.className = 'btn btn-sm btn-primary';
     }
-    $('chk-autostart').classList.toggle('checked', Boolean(dm.autostartEnabled));
+    const autoExitChecked = Boolean(state.config?.options?.autoExitWithClient);
+    $('chk-autoexit')?.classList.toggle('checked', autoExitChecked);
+    $('opt-autoexit')?.setAttribute('aria-checked', String(autoExitChecked));
+
+    const sc = state.shortcut || {};
+    const scSub = $('shortcut-takeover-sub');
+    const scBtn = $('shortcut-takeover-btn');
+    if (scSub && scBtn) {
+      if (!sc.supported || !sc.targetExe) {
+        scSub.textContent = '未检测到 Antigravity 安装目录';
+        scBtn.disabled = true;
+      } else if (sc.takenOver) {
+        scSub.innerHTML = `<span style="color:var(--ok)">已接管 ${sc.takenOverCount} 个快捷方式</span> · 无需开机自启，点击图标第 0 秒即走代理`;
+        scBtn.textContent = '还原';
+        scBtn.className = 'btn btn-sm btn-danger';
+        scBtn.disabled = false;
+      } else if (sc.partial) {
+        scSub.innerHTML = `<span style="color:var(--warn)">部分接管 (${sc.takenOverCount}/${sc.totalCount})</span> · 点击接管全部快捷方式`;
+        scBtn.textContent = '接管';
+        scBtn.className = 'btn btn-sm btn-primary';
+        scBtn.disabled = false;
+      } else {
+        scSub.textContent = `未接管（发现 ${sc.totalCount || 0} 个快捷方式，接管后点击图标自动拉起守护）`;
+        scBtn.textContent = '接管';
+        scBtn.className = 'btn btn-sm btn-primary';
+        scBtn.disabled = (sc.totalCount || 0) === 0;
+      }
+    }
+
+    const autoChecked = Boolean(dm.autostartEnabled);
+    $('chk-autostart').classList.toggle('checked', autoChecked);
+    $('opt-autostart').setAttribute('aria-checked', String(autoChecked));
+    const autoSub = $('autostart-sub');
+    if (autoSub) {
+      if (dm.autostartBlockedByWindows) {
+        autoSub.innerHTML = '<span style="color:var(--warn)">已被 Windows 启动项管理禁用，点击重新勾选即可修复</span>';
+      } else if (autoChecked) {
+        autoSub.textContent = '已启用（Windows 登录后后台静默启动）';
+      } else {
+        autoSub.textContent = '未启用';
+      }
+    }
 
     const tk = state.takeover;
 
@@ -1376,9 +1445,14 @@
     const dpBtn = $('dll-patch-btn');
     if (dpSub && dpBtn) {
       const activeNotice = (dllPatchNotice && Date.now() < dllPatchNotice.expiresAt) ? dllPatchNotice : null;
-      const noticeHtml = activeNotice
-        ? `<div style="color:${activeNotice.type === 'err' ? 'var(--danger)' : 'var(--ok)'};margin-top:2px;">${escapeHtml(activeNotice.text)}</div>`
+      const restartWarnHtml = dp.needsRestart
+        ? '<div style="color:var(--warn);margin-top:2px;">检测到客户端更新，已自动补回 version.dll，需重启 Antigravity 生效</div>'
         : '';
+      const noticeHtml = (activeNotice
+        ? `<div style="color:${activeNotice.type === 'err' ? 'var(--danger)' : 'var(--ok)'};margin-top:2px;">${escapeHtml(activeNotice.text)}</div>`
+        : '') + restartWarnHtml;
+      const dllRestartBtn = $('dll-restart-btn');
+      if (dllRestartBtn) dllRestartBtn.classList.toggle('hidden', !dp.needsRestart);
 
       if (!dp.supported || !dp.installDir) {
         dpSub.innerHTML = '未检测到 Antigravity 安装目录' + noticeHtml;
@@ -1411,6 +1485,28 @@
           dpBtn.className = 'btn btn-sm btn-primary';
           dpBtn.disabled = !dp.bundledExists;
         }
+      }
+    }
+
+    const pac = state.pac || {};
+    const pacSub = $('pac-takeover-sub');
+    const pacBtn = $('pac-takeover-btn');
+    if (pacSub && pacBtn) {
+      if (!pac.supported) {
+        pacSub.textContent = '仅支持 Windows 平台';
+        pacBtn.disabled = true;
+      } else if (pac.enabled) {
+        pacSub.innerHTML = `<span style="color:var(--ok)">已接管</span> · ${escapeHtml(pac.expectedUrl)}（仅规则域名走代理，其余直连）`;
+        pacBtn.textContent = '还原';
+        pacBtn.className = 'btn btn-sm btn-danger';
+        pacBtn.disabled = false;
+      } else {
+        pacSub.textContent = pac.currentUrl
+          ? `当前: ${pac.currentUrl}`
+          : '未接管（免重启让内置浏览器按规则走代理，其余流量直连）';
+        pacBtn.textContent = '接管';
+        pacBtn.className = 'btn btn-sm btn-primary';
+        pacBtn.disabled = false;
       }
     }
   }
@@ -1867,6 +1963,47 @@
       btn.disabled = false;
     }
   });
+  $('shortcut-takeover-btn')?.addEventListener('click', async () => {
+    const btn = $('shortcut-takeover-btn');
+    if (btn.disabled) return;
+    const action = state.shortcut?.takenOver ? 'restore' : 'enable';
+    btn.disabled = true;
+    btn.textContent = action === 'restore' ? '还原中...' : '接管中...';
+    try {
+      state = await api('/api/takeover', 'POST', { target: 'shortcut', action });
+      renderAll();
+    } catch (err) {
+      $('shortcut-takeover-sub').innerHTML = `<span style="color:var(--danger)">操作失败: ${escapeHtml(err?.message || '请求超时')}</span>`;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $('opt-autoexit')?.addEventListener('click', async () => {
+    const el = $('opt-autoexit');
+    if (el.dataset.busy === '1') return;
+    el.dataset.busy = '1';
+    try {
+      const next = !state.config?.options?.autoExitWithClient;
+      state = await api('/api/config', 'POST', { options: { autoExitWithClient: next } });
+      renderAll();
+    } finally {
+      el.dataset.busy = '0';
+    }
+  });
+  $('dll-restart-btn')?.addEventListener('click', async () => {
+    const btn = $('dll-restart-btn');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = '重启中...';
+    try {
+      const res = await api('/api/restart-antigravity', 'POST', {});
+      if (res?.status) state = res.status;
+      renderAll();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '重启生效';
+    }
+  });
   $('opt-autostart').addEventListener('click', async () => {
     const el = $('opt-autostart');
     if (el.dataset.busy === '1') return;
@@ -1926,6 +2063,22 @@
     } finally {
       dllPatchBusy = false;
       renderAll();
+    }
+  });
+
+  $('pac-takeover-btn')?.addEventListener('click', async () => {
+    const btn = $('pac-takeover-btn');
+    if (btn.disabled) return;
+    const action = state.pac?.enabled ? 'restore' : 'enable';
+    btn.disabled = true;
+    btn.textContent = action === 'restore' ? '还原中...' : '接管中...';
+    try {
+      state = await api('/api/takeover', 'POST', { target: 'pac', action });
+      renderAll();
+    } catch (err) {
+      $('pac-takeover-sub').innerHTML = `<span style="color:var(--danger)">操作失败: ${escapeHtml(err?.message || '请求超时')}</span>`;
+    } finally {
+      btn.disabled = false;
     }
   });
 

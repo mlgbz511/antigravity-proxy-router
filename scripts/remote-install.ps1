@@ -1,3 +1,7 @@
+param(
+    [switch]$Uninstall,
+    [switch]$LogonAutostart
+)
 $ErrorActionPreference = 'Stop'
 
 $RepoOwner = 'mlgbz511'
@@ -22,7 +26,10 @@ try {
     }
 
     Write-Host "[3/3] Running install.ps1..."
-    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $InstallScript
+    $installArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $InstallScript)
+    if ($Uninstall) { $installArgs += '-Uninstall' }
+    if ($LogonAutostart) { $installArgs += '-LogonAutostart' }
+    & powershell.exe @installArgs
 } finally {
     if (Test-Path $TmpDir) {
         Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue

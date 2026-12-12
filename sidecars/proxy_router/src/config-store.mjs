@@ -52,6 +52,8 @@ function defaultConfig() {
       allowedCountries: [...DEFAULT_ALLOWED_COUNTRIES],
       blockedCountries: [...DEFAULT_BLOCKED_COUNTRIES],
       healthCheckIntervalSec: 60,
+      autoExitWithClient: false,
+      dllPatchDesired: true,
     },
     proxies: [
       {
@@ -69,6 +71,8 @@ function defaultConfig() {
     rules: structuredClone(DEFAULT_RULES),
     settingsBackup: null,
     envBackup: null,
+    pacBackup: null,
+    shortcutBackup: null,
     listenHost: '127.0.0.1',
     listenPort: 17890,
   };

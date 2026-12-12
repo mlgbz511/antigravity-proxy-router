@@ -1,8 +1,12 @@
-﻿param([switch]$Uninstall)
+﻿param(
+    [switch]$Uninstall,
+    [switch]$LogonAutostart
+)
 $ErrorActionPreference = 'Stop'
 $pluginName = 'antigravity-proxy-router'
 $src = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $dst = Join-Path $env:USERPROFILE (".gemini\config\plugins\" + $pluginName)
+$dataDir = Join-Path $env:USERPROFILE (".gemini\config\plugin-data\" + $pluginName)
 
 function Remove-TargetIfExists($path) {
     if (-not (Test-Path $path)) { return }
@@ -15,11 +19,36 @@ function Remove-TargetIfExists($path) {
 }
 
 if ($Uninstall) {
+    $shortcutRestored = $false
+    try {
+        Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/takeover' -Method Post -ContentType 'application/json' -Body '{"target":"shortcut","action":"restore"}' -TimeoutSec 3 | Out-Null
+        $shortcutRestored = $true
+    } catch {}
+
+    if (-not $shortcutRestored) {
+        $scMgr = Join-Path $dst 'sidecars\proxy_router\src\shortcut-manager.mjs'
+        $cfgStore = Join-Path $dst 'sidecars\proxy_router\src\config-store.mjs'
+        if ((Test-Path $scMgr) -and (Test-Path $cfgStore)) {
+            try {
+                $scUrl = ([Uri]$scMgr).AbsoluteUri
+                $cfgUrl = ([Uri]$cfgStore).AbsoluteUri
+                $js = "import { ConfigStore } from '$cfgUrl'; import { restoreShortcutTakeover } from '$scUrl'; restoreShortcutTakeover(new ConfigStore());"
+                & node --input-type=module -e $js 2>$null
+            } catch {}
+        }
+    }
+
     $daemonScript = Join-Path $dst 'scripts\daemon.ps1'
     if (Test-Path $daemonScript) {
         try { & $daemonScript -Action disable-autostart | Out-Null } catch {}
         try { & $daemonScript -Action stop | Out-Null } catch {}
     }
+
+    foreach ($vbsName in @('launch-antigravity.vbs', 'start-hidden.vbs')) {
+        $vbsPath = Join-Path $dataDir $vbsName
+        if (Test-Path $vbsPath) { Remove-Item -Path $vbsPath -Force -ErrorAction SilentlyContinue }
+    }
+
     if (Test-Path $dst) {
         Remove-TargetIfExists $dst
         Write-Host "[OK] Uninstalled: $dst"
@@ -47,7 +76,7 @@ if (-not (Test-Path $dst)) {
     New-Item -ItemType Directory -Path $dst -Force | Out-Null
 }
 
-foreach ($rel in @('plugin.json', 'README.md', 'assets', 'skills', 'sidecars', 'scripts')) {
+foreach ($rel in @('plugin.json', 'README.md', 'README.zh-CN.md', 'skills', 'sidecars', 'scripts')) {
     $from = Join-Path $src $rel
     if (Test-Path $from) {
         if ((Get-Item $from) -is [IO.DirectoryInfo]) {
@@ -55,6 +84,21 @@ foreach ($rel in @('plugin.json', 'README.md', 'assets', 'skills', 'sidecars', '
         } else {
             Copy-Item -Path $from -Destination (Join-Path $dst $rel) -Force
         }
+    }
+}
+
+# Deploy assets cleanly (skip assets/bin/archive so old archived DLLs are not copied)
+$assetsSrc = Join-Path $src 'assets'
+if (Test-Path $assetsSrc) {
+    $assetsDst = Join-Path $dst 'assets'
+    New-Item -ItemType Directory -Path $assetsDst -Force | Out-Null
+    $logoSrc = Join-Path $assetsSrc 'logo.svg'
+    if (Test-Path $logoSrc) { Copy-Item -Path $logoSrc -Destination (Join-Path $assetsDst 'logo.svg') -Force }
+    $dllSrc = Join-Path $assetsSrc 'bin\version.dll'
+    if (Test-Path $dllSrc) {
+        $binDst = Join-Path $assetsDst 'bin'
+        New-Item -ItemType Directory -Path $binDst -Force | Out-Null
+        Copy-Item -Path $dllSrc -Destination (Join-Path $binDst 'version.dll') -Force
     }
 }
 
@@ -77,20 +121,34 @@ try {
     Write-Host "[WARN] Failed to create repair shortcut: $_"
 }
 
-# Auto-configure: start daemon, enable custom routing mode, and take over settings.json
+# Auto-configure: restart daemon cleanly so upgrades run new code, configure mode, and apply takeovers
 $daemonScript = Join-Path $dst 'scripts\daemon.ps1'
 if (Test-Path $daemonScript) {
     try {
-        & $daemonScript -Action enable-autostart | Out-Null
+        try { & $daemonScript -Action stop | Out-Null } catch {}
+        Start-Sleep -Milliseconds 400
         & $daemonScript -Action start
-        $cfgBody = '{"connectionMode":"custom"}'
-        Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/config' -Method Post -ContentType 'application/json' -Body $cfgBody -TimeoutSec 5 | Out-Null
-        $tkBody = '{"target":"settings","action":"enable"}'
-        Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/takeover' -Method Post -ContentType 'application/json' -Body $tkBody -TimeoutSec 5 | Out-Null
-        if (Test-Path (Join-Path $dst 'assets\bin\version.dll')) {
-            Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/dll-patch' -Method Post -ContentType 'application/json' -Body '{"action":"enable"}' -TimeoutSec 5 | Out-Null
+
+        if ($LogonAutostart) {
+            & $daemonScript -Action enable-autostart | Out-Null
+            $cfgBody = '{"connectionMode":"custom","options":{"autoExitWithClient":false,"dllPatchDesired":true}}'
+            Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/config' -Method Post -ContentType 'application/json' -Body $cfgBody -TimeoutSec 5 | Out-Null
+            Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/takeover' -Method Post -ContentType 'application/json' -Body '{"target":"settings","action":"enable"}' -TimeoutSec 5 | Out-Null
+            if (Test-Path (Join-Path $dst 'assets\bin\version.dll')) {
+                Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/dll-patch' -Method Post -ContentType 'application/json' -Body '{"action":"enable"}' -TimeoutSec 5 | Out-Null
+            }
+            Write-Host "[OK] Auto-configured (LogonAutostart): daemon started, connectionMode=custom, settings.json & version.dll taken over"
+        } else {
+            try { & $daemonScript -Action disable-autostart | Out-Null } catch {}
+            $cfgBody = '{"connectionMode":"custom","options":{"autoExitWithClient":true,"dllPatchDesired":true}}'
+            Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/config' -Method Post -ContentType 'application/json' -Body $cfgBody -TimeoutSec 5 | Out-Null
+            Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/takeover' -Method Post -ContentType 'application/json' -Body '{"target":"settings","action":"enable"}' -TimeoutSec 5 | Out-Null
+            Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/takeover' -Method Post -ContentType 'application/json' -Body '{"target":"shortcut","action":"enable"}' -TimeoutSec 10 | Out-Null
+            if (Test-Path (Join-Path $dst 'assets\bin\version.dll')) {
+                Invoke-RestMethod -Uri 'http://127.0.0.1:17891/api/dll-patch' -Method Post -ContentType 'application/json' -Body '{"action":"enable"}' -TimeoutSec 5 | Out-Null
+            }
+            Write-Host "[OK] Auto-configured (Shortcut Launcher + Auto-Exit=45s, 0 logon autostart): settings.json, shortcuts & version.dll taken over"
         }
-        Write-Host "[OK] Auto-configured: daemon started, connectionMode=custom, settings.json & version.dll taken over"
     } catch {
         Write-Host "[WARN] Plugin installed, but auto-configure skipped: $_"
     }
